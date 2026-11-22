@@ -4,6 +4,7 @@ import javassist.CtClass;
 import javassist.CtMethod;
 import javassist.Modifier;
 import uk.betacraft.legacyfix.Agent;
+import uk.betacraft.legacyfix.Logger;
 import uk.betacraft.legacyfix.patch.api.CtTransformer;
 import uk.betacraft.legacyfix.patch.api.Patch;
 import uk.betacraft.legacyfix.patch.api.PatchPool;
@@ -35,6 +36,7 @@ public class DisplayListsPatch extends Patch {
                 // ACC_NATIVE (0x0100), so native methods report isEmpty() == false - check the
                 // modifier ourselves.
                 if (glGenListsMethod.isEmpty() || Modifier.isNative(glGenListsMethod.getModifiers())) {
+                    Logger.debug("lwjgl-genlists", "GL11.glGenLists is abstract or native, skipping");
                     return;
                 }
                 glGenListsMethod.insertBefore("" +

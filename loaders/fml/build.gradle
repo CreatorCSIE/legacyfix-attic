@@ -1,0 +1,25 @@
+plugins {
+    id 'java'
+}
+
+targetCompatibility = 6
+sourceCompatibility = 6
+
+repositories {
+    mavenCentral()
+}
+
+sourceSets {
+    api {
+        java {
+            srcDir 'src/api/java'
+        }
+    }
+}
+
+dependencies {
+    implementation project(':common')
+    compileOnly sourceSets.api.output
+
+    compileOnly rootProject.files('libs/javassist-java5.jar')
+}

@@ -18,12 +18,15 @@ public class Patcher implements PatchPool {
         new URLClassLoaderPatch(),
         new ThreadTargetPatch(),
         new UnfinalFieldsPatch(),
+        new AnonymousClassPatch(),
         new SecurityManagerPatch(),
         new SunReflectPatch(),
         new Pack200Patch(),
         new CommonsLangVersionPatch(),
         new AsmClassVersionPatch(),
-        new InterfaceMethodRefPatch()
+        new InterfaceMethodRefPatch(),
+        new FmlTweakSortPatch(),
+        new GameDirPatch()
     };
 
     public static final Patch[] GAME_PATCHES = new Patch[]{
@@ -45,12 +48,12 @@ public class Patcher implements PatchPool {
         new DeAwtPatch(),
         new MousePatch(),
         new VSyncPatch(),
-        new GameDirPatch(),
         new IndevSoundPatch(),
         new IntelGraphicsPatch(),
         new Gl4esQuadPatch(),
         new Gl4esQuadTablePatch(),
         new ScreenshotPatch(),
+        new GuiScalePatch(),
         new SeecretSaturdayPatch(),
         new TexturePackFolderPatch(),
         new BetaForgePatch(),

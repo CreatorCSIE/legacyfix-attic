@@ -5,14 +5,19 @@ import uk.betacraft.legacyfix.addon.AddonLoader;
 import uk.betacraft.legacyfix.agent.FabricInjector;
 import uk.betacraft.legacyfix.agent.FmlInjector;
 import uk.betacraft.legacyfix.agent.LaunchWrapperInjector;
+import uk.betacraft.legacyfix.jvm.AppletPolyfill;
 import uk.betacraft.legacyfix.patch.Patcher;
 import uk.betacraft.legacyfix.patch.api.CtTransformer;
+import uk.betacraft.legacyfix.patch.api.Patch;
+import uk.betacraft.legacyfix.patch.impl.misc.GameDirPatch;
 import uk.betacraft.legacyfix.util.BouncyCastleUtils;
 import uk.betacraft.legacyfix.util.JvmUtils;
+import uk.betacraft.legacyfix.util.StreamUtils;
 
 import javax.swing.*;
 import java.awt.*;
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.instrument.ClassDefinition;
 import java.lang.instrument.ClassFileTransformer;
@@ -29,7 +34,8 @@ public class Agent {
 
     public static boolean loaded = false;
     public static boolean active = false;
-    private static final String JVM_PATCHES_PROPERTY = "legacyfix.agent.jvmPatches";
+    private static final String JVM_PATCHES_PROP = "lf.agent.jvmPatches";
+    private static Instrumentation lwInst;
 
     private static String javaStringLiteral(String s) {
         StringBuilder sb = new StringBuilder("\"");
@@ -56,20 +62,32 @@ public class Agent {
         loaded = true;
         Logger.info("Loading agent (" + VERSION + ")");
 
+        if (JvmUtils.getJvmVersion() >= 26) {
+            try {
+                AppletPolyfill.install();
+                Logger.info("Installed applet polyfill");
+            } catch (Throwable t) {
+                Logger.error("Failed to install applet polyfill", t);
+            }
+        }
+
         if (LaunchWrapperInjector.inject(inst)) {
             Logger.info("Injected LaunchWrapper transformer");
-            System.setProperty(JVM_PATCHES_PROPERTY, "true");
+            lwInst = inst;
+            System.setProperty(JVM_PATCHES_PROP, "true");
             install(inst, new Patcher(ClassPool.getDefault(), Patcher.JVM_PATCHES));
             return;
         }
 
-        if (FmlInjector.inject()) {
+        if (FmlInjector.inject(inst)) {
             Logger.info("Injected legacy FML transformer");
+            installGameDirPatch(inst);
             return;
         }
 
         if (FabricInjector.inject()) {
             Logger.info("Injected Fabric mod");
+            installGameDirPatch(inst);
             return;
         }
 
@@ -79,6 +97,10 @@ public class Agent {
 
         active = true;
         install(inst, new Patcher(ClassPool.getDefault()));
+    }
+
+    private static void installGameDirPatch(Instrumentation inst) {
+        install(inst, new Patcher(ClassPool.getDefault(), new Patch[]{new GameDirPatch()}));
     }
 
     private static void install(Instrumentation inst, final Patcher patcher) {
@@ -121,11 +143,13 @@ public class Agent {
             loadedClasses.put(allLoaded[i].getName(), allLoaded[i]);
         }
 
+        final Set<String> redefinedClasses = new HashSet<String>();
         for (String className : ctTransformersMap.keySet()) {
             Class<?> loadedClass = loadedClasses.get(className);
             if (loadedClass == null) {
                 continue; // not loaded yet: the load-time transformer will apply it
             }
+
             try {
                 ClassPool pool = ClassPool.getDefault();
                 CtClass ctClass = pool.get(className);
@@ -143,11 +167,14 @@ public class Agent {
                 // escaping premain kills the JVM outright (signal 6).
                 inst.redefineClasses(new ClassDefinition(loadedClass,
                     patcher.applyTransformers(className, ctClass.toBytecode())));
+                redefinedClasses.add(className);
                 ctClass.detach();
             } catch (Throwable e) {
                 Logger.error("Failed to prepare redefinition for " + className, e);
             }
         }
+
+        List<Class<?>> retransformTargets = findRetransformTargets(inst, patcher, redefinedClasses);
 
         inst.addTransformer(new ClassFileTransformer() {
             public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined, ProtectionDomain protectionDomain, byte[] classfileBuffer) {
@@ -156,6 +183,12 @@ public class Agent {
                 }
 
                 String dotName = className.replace('/', '.');
+
+                // retransforming a class redefined before hands already-patched bytes
+                if (classBeingRedefined != null && redefinedClasses.contains(dotName)) {
+                    return null;
+                }
+
                 byte[] currentBuffer = classfileBuffer;
 
                 List<CtTransformer> ctTransformers = patcher.getCtTransformers().get(dotName);
@@ -185,11 +218,81 @@ public class Agent {
                 currentBuffer = patcher.applyTransformers(dotName, currentBuffer);
                 return currentBuffer == classfileBuffer ? null : currentBuffer;
             }
-        });
+        }, true);
+
+        for (Class<?> clazz : retransformTargets) {
+            try {
+                inst.retransformClasses(clazz);
+                Logger.debug("Retransformed already loaded class " + clazz.getName());
+            } catch (Throwable t) {
+                Logger.error("Failed to retransform already loaded class " + clazz.getName(), t);
+            }
+        }
+    }
+
+    private static List<Class<?>> findRetransformTargets(Instrumentation inst, Patcher patcher, Set<String> redefinedClasses) {
+        List<Class<?>> targets = new ArrayList<Class<?>>();
+        if (!inst.isRetransformClassesSupported()) {
+            return targets;
+        }
+
+        Object ownSource = codeSource(Agent.class);
+        for (Class<?> clazz : inst.getAllLoadedClasses()) {
+            ClassLoader loader = clazz.getClassLoader();
+            String name = clazz.getName();
+            if (loader == null || clazz.isArray() || name.indexOf('/') != -1 // hidden/lambda classes
+                || redefinedClasses.contains(name) || !inst.isModifiableClass(clazz)
+            ) {
+                continue;
+            }
+
+            Object source = codeSource(clazz);
+            if (source != null && source.equals(ownSource)) {
+                continue;
+            }
+
+            InputStream in = null;
+            try {
+                in = loader.getResourceAsStream(name.replace('.', '/') + ".class");
+                if (in == null) {
+                    continue;
+                }
+
+                byte[] original = StreamUtils.readInputStream(in);
+                if (original != null && patcher.applyTransformers(name, original) != original) {
+                    targets.add(clazz);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (in != null) {
+                    try {
+                        in.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+
+        return targets;
+    }
+
+    private static Object codeSource(Class<?> clazz) {
+        try {
+            ProtectionDomain domain = clazz.getProtectionDomain();
+            return domain == null || domain.getCodeSource() == null ? null : domain.getCodeSource().getLocation();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    public static void addLaunchWrapperTransformer(ClassFileTransformer transformer) {
+        if (lwInst != null) {
+            lwInst.addTransformer(transformer);
+        }
     }
 
     public static boolean appliesJvmPatches() {
-        return System.getProperty(JVM_PATCHES_PROPERTY) != null;
+        return System.getProperty(JVM_PATCHES_PROP) != null;
     }
 
     private static ImageIcon icon;

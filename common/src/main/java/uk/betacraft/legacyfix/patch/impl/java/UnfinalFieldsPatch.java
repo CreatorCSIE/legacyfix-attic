@@ -29,14 +29,39 @@ public class UnfinalFieldsPatch extends Patch {
     public void apply(PatchPool patchPool) {
         patchPool.addTransformer(new Transformer() {
             public byte[] transform(String name, byte[] bytecode) throws Exception {
-                if (!mentions(bytecode, "java/lang/reflect/Field") || !mentions(bytecode, "modifiers")) {
+                if (!mentions(bytecode, "java/lang/reflect/Field")) {
                     return null;
                 }
+
+                final boolean accessesModifiers = mentions(bytecode, "modifiers");
 
                 byte[] result = instrument(name, bytecode, new ExprEditor() {
                     public void edit(MethodCall m) throws CannotCompileException {
                         String cls = m.getClassName();
                         String method = m.getMethodName();
+
+                        if ("java.lang.Class".equals(cls) && "getDeclaredFields".equals(method)) {
+                            m.replace("" +
+                                "$_ = $proceed($$);" +
+                                "if ($0 == " + FIELD + ".class) {" +
+                                "    $_ = (" + FIELD + "[]) " + invokeStatic(STUB, "withModifiers", new String[] {"java.lang.Object.class"}, new String[] {"$_"}) + ";" +
+                                "}"
+                            );
+                            return;
+                        }
+
+                        if (!accessesModifiers) {
+                            if (FIELD.equals(cls) && modifiersWrite(method) != null) {
+                                m.replace("" +
+                                    "if (" + isUnfinalStatic() + ") {" +
+                                    "    " + invokeStatic(REMOVER, "setStatic", new String[] {FIELD + ".class", "java.lang.Object.class"}, new String[] {"$0", "($w) $2"}) + ";" +
+                                    "} else {" +
+                                    "    $proceed($$);" +
+                                    "}"
+                                );
+                            }
+                            return;
+                        }
 
                         if ("java.lang.Class".equals(cls) && "getDeclaredField".equals(method)) {
                             m.replace("" +
@@ -53,11 +78,11 @@ public class UnfinalFieldsPatch extends Patch {
                             return;
                         }
 
-                        String condition = valueCondition(method);
-                        if (condition != null) {
+                        String[] write = modifiersWrite(method);
+                        if (write != null) {
                             m.replace("" +
-                                "if (" + isModifiersField() + " && $1 instanceof " + FIELD + condition + ") {" +
-                                "    " + invokeStatic(REMOVER, "removeFinal", new String[] {FIELD + ".class"}, new String[] {"$1"}) + ";" +
+                                "if (" + isModifiersField() + " && $1 instanceof " + FIELD + write[0] + ") {" +
+                                "    " + invokeStatic(REMOVER, "setModifiers", new String[] {FIELD + ".class", "int.class"}, new String[] {"$1", "($w) " + write[1]}) + ";" +
                                 "} else if (" + isUnfinalStatic() + ") {" +
                                 "    " + invokeStatic(REMOVER, "setStatic", new String[] {FIELD + ".class", "java.lang.Object.class"}, new String[] {"$0", "($w) $2"}) + ";" +
                                 "} else {" +
@@ -88,18 +113,21 @@ public class UnfinalFieldsPatch extends Patch {
         });
     }
 
-    private static String valueCondition(String method) {
-        String dropsFinal = " && ((%s & " + java.lang.reflect.Modifier.FINAL + ") == 0)";
-
+    private static String[] modifiersWrite(String method) {
         if ("set".equals(method)) {
-            return " && $2 instanceof java.lang.Integer" + String.format(dropsFinal, "((java.lang.Integer) $2).intValue()");
+            return new String[] {" && $2 instanceof java.lang.Integer", "((java.lang.Integer) $2).intValue()"};
         }
-        if ("setInt".equals(method) || "setShort".equals(method) || "setByte".equals(method) || "setChar".equals(method)) {
-            return String.format(dropsFinal, "(int) $2");
+
+        if ("setInt".equals(method) || "setShort".equals(method) || "setByte".equals(method) || "setChar".equals(method)
+            || "setLong".equals(method) || "setFloat".equals(method) || "setDouble".equals(method)
+        ) {
+            return new String[] {"", "(int) $2"};
         }
-        if ("setLong".equals(method) || "setFloat".equals(method) || "setDouble".equals(method) || "setBoolean".equals(method)) {
-            return "";
+
+        if ("setBoolean".equals(method)) {
+            return new String[] {"", "0"};
         }
+
         return null;
     }
 
@@ -108,7 +136,8 @@ public class UnfinalFieldsPatch extends Patch {
     }
 
     private static String isUnfinalStatic() {
-        return "((java.lang.Boolean) " + invokeStatic(REMOVER, "isUnfinalStatic", new String[] {FIELD + ".class"}, new String[] {"$0"}) + ").booleanValue()";
+        int staticFinal = java.lang.reflect.Modifier.STATIC | java.lang.reflect.Modifier.FINAL;
+        return "($0 != null && ($0.getModifiers() & " + staticFinal + ") == " + staticFinal + " && ((java.lang.Boolean) " + invokeStatic(REMOVER, "isUnfinalStatic", new String[] {FIELD + ".class"}, new String[] {"$0"}) + ").booleanValue())";
     }
 
     private static String readExpression(String method) {

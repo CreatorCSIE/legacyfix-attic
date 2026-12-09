@@ -146,7 +146,7 @@
         ]
     },
     {
-        "version": "^a1\\.0\\.1[2-3](?:-[0-9]{4,6})?$",
+        "version": "^a1\\.0\\.1[2-3](?:_01)?(?:-[0-9]{4,6})?$",
         "desc": "a1.0.12 to a1.0.13_01",
         "assetIndex": "a1.0.12",
         "settings": [
@@ -204,6 +204,20 @@
         "desc": "a1.2.0_02 to b1.1_02",
         "assetIndex": "a1.2.0_02",
         "settings": [
+            "lf.proxy.serveAs64x32",
+            "lf.proxy.convertAlexToSteve",
+            "lf.proxy.rotateBottomTextures",
+            "lf.proxy.overlayOuterBodyToBase",
+            "java.util.Arrays.useLegacyMergeSort=true",
+            "lf.applet"
+        ]
+    },
+    {
+        "version": "^(Demo \\(PC Gamer\\)|b1\\.3-(?:.+)?demo)$",
+        "desc": "b1.3 PC Gamer Demo",
+        "assetIndex": "b1.2",
+        "settings": [
+            "lf.skin.ignoreUsernames=DemoUser",
             "lf.proxy.serveAs64x32",
             "lf.proxy.convertAlexToSteve",
             "lf.proxy.rotateBottomTextures",

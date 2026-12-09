@@ -19,9 +19,10 @@ if (releaseVersion) {
     version "nightly-${runId}"
 } else {
     version "dev-${new Date().format('yyyyMMdd')}"
+    ext.devBuild = true
 }
 
-subprojects {
+configure(subprojects - project(':loaders')) {
     apply plugin: 'java'
 
     processResources {
@@ -41,19 +42,20 @@ evaluationDependsOn(':common')
 
 shadowJar {
     archiveClassifier.set('')
+    if (project.findProperty('devBuild')) {
+        archiveVersion.set('dev')
+    }
     configurations = [project(':common').configurations.runtimeClasspath]
     from project(':common').jar
-    from project(':fabric').jar
-    from project(':fml').jar
-    from project(':risugami').jar
-    from project(':common').pack200Jar
-
-    relocate 'org.apache.commons.compress', 'uk.betacraft.legacyfix.shadow.compress'
+    project(':loaders').subprojects.each { from it.jar }
 
     exclude 'javassist/tools/**'
     exclude 'javassist/scopedpool/**'
     exclude 'javassist/convert/**'
     exclude 'javassist/bytecode/analysis/**'
+
+    relocate 'javassist', 'uk.betacraft.legacyfix.shadow.javassist'
+    relocate 'org.json', 'uk.betacraft.legacyfix.shadow.org.json'
 
     manifest {
         attributes(

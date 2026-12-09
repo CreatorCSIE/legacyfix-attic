@@ -4,7 +4,9 @@ import uk.betacraft.legacyfix.Agent;
 import uk.betacraft.legacyfix.Logger;
 import uk.betacraft.legacyfix.proxy.api.MinecraftApi;
 
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 
 public class SkinUtils {
     public static final boolean OVERLAY_OUTER_HEAD_LAYER = Agent.getBooleanSetting("lf.proxy.overlayOuterHeadLayer", false);
@@ -12,6 +14,69 @@ public class SkinUtils {
     public static final boolean ROTATE_BOTTOM_TEXTURES = Agent.getBooleanSetting("lf.proxy.rotateBottomTextures", false);
     public static final boolean CONVERT_ALEX_TO_STEVE = Agent.getBooleanSetting("lf.proxy.convertAlexToSteve", false);
     public static final boolean SERVE_AS_64x32 = Agent.getBooleanSetting("lf.proxy.serveAs64x32", false);
+    // set by the skin64 addon once the model/UV surgery is armed for this client
+    public static final boolean SKIN64_ACTIVE = Agent.getBooleanSetting("lf.skin64.active", false);
+    // Player-model arm width (3=slim, 4=steve) fed as a constructor argument by the
+    // skin64-armed player model ctor ONLY. The width is absorbed into the model
+    // instance at construction; zombie/skeleton/preview models never read this field.
+    // updateModelType is the single writer.
+    public static int lf$slimW = 4;
+    // set by the armed player render's static init: the class holding the
+    // static lf$refresh() that rebuilds its model fields when lf$slimW
+    // changes AFTER the render instance was constructed (late official skin
+    // metadata / texman re-detection).
+    public static Class lf$renderClass;
+
+    /** Rebuild the live player models if the width decision arrived late. */
+    public static void requestModelRefresh() {
+        try {
+            if (lf$renderClass != null) {
+                lf$renderClass.getMethod("lf$refresh").invoke(null);
+            }
+        } catch (Throwable t) {
+            Logger.error("requestModelRefresh", t);
+        }
+    }
+
+    // true once the width was decided by any route; the render ctor calls
+    // ensureSlim() so the decision exists BEFORE the first model is built
+    // (the player render is constructed before char.png ever reaches the
+    // texman hook, and the width is absorbed into instance geometry).
+    private static boolean slimDecided = false;
+    // true once the proxy path has decided (raw skin bytes + optional profile
+    // metadata). The texman pixel hook must never override that decision: it
+    // also fires for the default jar char.png (always steve) and for sheets
+    // the proxy already normalized to 64x64, where forceOpaque makes the
+    // slim cols 54..56 opaque and the alpha probe misreads them as classic.
+    private static boolean proxyDecided = false;
+
+    /**
+     * Idempotent first-decision probe: reads /char.png straight off the game
+     * classpath and runs the alpha detection. Called from the armed render
+     * ctor; later proxy/texman updates override it (they are closer to the
+     * authoritative skin source).
+     */
+    public static void ensureSlim() {
+        if (slimDecided) {
+            return;
+        }
+        try {
+            InputStream in = ClassLoader.getSystemResourceAsStream("char.png");
+            if (in == null) {
+                return;
+            }
+            try {
+                javax.imageio.ImageIO.setUseCache(false);
+                BufferedImage img = javax.imageio.ImageIO.read(in);
+                lf$slimW = detectSlim(img) ? 3 : 4;
+            } finally {
+                in.close();
+            }
+            slimDecided = true;
+        } catch (Throwable t) {
+            Logger.error("ensureSlim", t);
+        }
+    }
 
     public static boolean requiresFixing() {
         return OVERLAY_OUTER_BODY_TO_BASE || OVERLAY_OUTER_HEAD_LAYER || ROTATE_BOTTOM_TEXTURES || CONVERT_ALEX_TO_STEVE || SERVE_AS_64x32;
@@ -42,12 +107,44 @@ public class SkinUtils {
 
         try {
             if (skinData.skin != null) {
+                updateModelType(skinData);
                 ByteArrayInputStream bis = new ByteArrayInputStream(skinData.skin);
                 ImageUtils img = new ImageUtils(bis);
 
                 // classic before 0.24
                 if (OVERLAY_OUTER_HEAD_LAYER) {
                     img = overlayHeadLayer(img);
+                }
+
+                // skin64: the patched client re-UVs the left limbs to rows 48-64
+                // with /64 v-divisors, so sheets must be delivered as 64x64.
+                // Bottom-face rotation keeps running (the client convention for
+                // bottom quads is unchanged); the lower halves get their own
+                // rotation pass for natively-64 sheets.
+                if (SKIN64_ACTIVE) {
+                    boolean tall = img.getImage().getHeight() == 64;
+                    // Era C (b1.8+) clients read the true 1.8 sheet: their
+                    // bottom-quad UVs already follow the modern convention, so
+                    // the classic bottom rotation must not run for them.
+                    boolean modern = Agent.getBooleanSetting("lf.skin64.modern", false);
+                    // the classic model has no overlay boxes beyond the hat, so
+                    // the 1.8 layer bands are baked onto their base bands first;
+                    // rotation then flips the combined bottom slots as one.
+                    if (tall && OVERLAY_OUTER_BODY_TO_BASE) {
+                        img = overlayLayers64(img);
+                    }
+                    if (ROTATE_BOTTOM_TEXTURES && !modern) {
+                        rotateBottomTX(img);
+                    }
+                    if (CONVERT_ALEX_TO_STEVE && skinData.alex) {
+                        alexToSteve(img);
+                    }
+                    if (!tall) {
+                        img = new ImageUtils(upgrade64(img.getImage(), true));
+                    } else if (ROTATE_BOTTOM_TEXTURES && !modern) {
+                        rotateBottomLower(img);
+                    }
+                    return img.getInByteForm();
                 }
 
                 // before 14w03a
@@ -78,6 +175,218 @@ public class SkinUtils {
         return null;
     }
 
+    /**
+     * Single entry that decides the player-model arm width. Metadata is the
+     * semantic source (ProfileHandler/MinecraftApi set alex only when the
+     * profile says model=slim); sheets fetched without a model metadata flag
+     * fall back to pixel detection. Every skin-handling path must go through
+     * here - never set lf$slimW directly.
+     */
+    public static void updateModelType(MinecraftApi.SkinData skinData) {
+        try {
+            if (skinData == null || skinData.skin == null) {
+                return;
+            }
+            if (skinData.modelKnown) {
+                int w = skinData.alex ? 3 : 4;
+                if (w != lf$slimW) {
+                    lf$slimW = w;
+                    requestModelRefresh();
+                }
+                slimDecided = true;
+                proxyDecided = true;
+                Logger.info("[skin64] arm width from profile metadata: " + (skinData.alex ? "slim (3)" : "classic (4)"));
+                return;
+            }
+            ImageUtils img = new ImageUtils(new ByteArrayInputStream(skinData.skin));
+            applyPixelDecision(img.getImage());
+            // decided from the raw served bytes: lock out the texman re-detect
+            proxyDecided = true;
+        } catch (Throwable t) {
+            Logger.error("updateModelType", t);
+        }
+    }
+
+    /**
+     * Pixel-only route (client texture hook): no metadata available. Skipped
+     * once the proxy path has decided - see proxyDecided.
+     */
+    public static void updateModelType(BufferedImage img) {
+        try {
+            if (proxyDecided) {
+                return;
+            }
+            applyPixelDecision(img);
+        } catch (Throwable t) {
+            Logger.error("updateModelType", t);
+        }
+    }
+
+    private static void applyPixelDecision(BufferedImage img) {
+        int w = detectSlim(img) ? 3 : 4;
+        if (w != lf$slimW) {
+            lf$slimW = w;
+            Logger.info("[skin64] arm width from texture pixels: " + (w == 3 ? "slim (3)" : "classic (4)"));
+            requestModelRefresh();
+        }
+        slimDecided = true;
+    }
+
+    /**
+     * Alpha fallback probe for the slim layout. The arm band is [d|w|d|w]:
+     * steve paints the right-arm back face at (52,20)-(56,32); a slim sheet
+     * (w=3) ends its back face at x=54, so cols 54..56 stay empty. Verified
+     * against a live slim sheet (back 51..54 full, 54..56 zero).
+     */
+    public static boolean detectSlim(BufferedImage img) {
+        if (img == null || img.getWidth() < 64 || img.getHeight() < 32) {
+            return false;
+        }
+        for (int x = 54; x < 56; x++) {
+            for (int y = 20; y < 32; y++) {
+                if ((img.getRGB(x, y) >> 24 & 0xFF) != 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Texture-load hook installed into the client's texture manager by the
+     * skin64 addon: upgrades a freshly decoded 64x32 sheet to 64x64, but only
+     * for the paths whose model actually got re-UV'd (fb and its subclasses:
+     * player skin, zombie/skeleton, armor layers). Everything else - other mob
+     * sheets, blocks, gui - must stay 64x32 or the unpatched UVs would read
+     * garbage. The proxy path may already have upgraded the served bytes, in
+     * which case the height check makes this a no-op.
+     */
+    public static BufferedImage upgradeIfNeeded(BufferedImage img, String path) {
+        try {
+            if (!SKIN64_ACTIVE || img == null || path == null) {
+                return img;
+            }
+            // the player sheet is the slim signal carrier even when it needs no
+            // upgrade (natively 64x64); other sheets must not touch the width.
+            // No texture remap is needed: the client's UV formula (i+d+k*w) is
+            // the same [d|w|d|w] layout a real 1.8 slim sheet is painted in.
+            // Beta/Alpha load the player sheet as /mob/char.png (the classic
+            // era uses /char.png); pigzombie rides the zombie model and needs
+            // the same upgrade once the biped ctor is re-UV'd.
+            if ("/char.png".equals(path) || "/mob/char.png".equals(path)) {
+                updateModelType(img);
+            }
+            if (img.getWidth() != 64 || img.getHeight() != 32) {
+                return img;
+            }
+            if (path.startsWith("/armor/")) {
+                return upgrade64(img, false);
+            }
+            if (path.equals("/char.png") || path.equals("/mob/char.png")
+                || path.equals("/mob/zombie.png") || path.equals("/mob/pigzombie.png")
+                || path.equals("/mob/skeleton.png")) {
+                return upgrade64(img, true);
+            }
+        } catch (Throwable t) {
+            Logger.error("upgradeIfNeeded", t);
+        }
+        return img;
+    }
+
+    /**
+     * 64x32 -> 64x64 using the 1.8 sheet-upgrade recipe: the left arm and left
+     * leg bands (rows 48-64) become horizontally mirrored copies of the right
+     * limb faces (rows 16-32), so a mirror=false box at (32,48)/(16,48) renders
+     * the same pixels the classic mirror flag used to produce. normalize adds
+     * the 1.8 alpha fixes (force-opaque base bands, strip alpha from fully
+     * solid overlay bands); armor sheets only get the mirror copies.
+     */
+    public static BufferedImage upgrade64(BufferedImage src, boolean normalize) {
+        BufferedImage dst = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+        for (int x = 0; x < 64; x++) {
+            for (int y = 0; y < 32; y++) {
+                dst.setRGB(x, y, src.getRGB(x, y));
+            }
+        }
+        // {dx, dy, w, h, sx, sy}: dest left edge, source left edge, read flipped.
+        // All sources live in rows 16-32, all dests in rows 48-64: no overlap.
+        int[][] copies = {
+            {20, 48, 4, 4, 4, 16},
+            {24, 48, 4, 4, 8, 16},
+            {16, 52, 4, 12, 8, 20},
+            {20, 52, 4, 12, 4, 20},
+            {24, 52, 4, 12, 0, 20},
+            {28, 52, 4, 12, 12, 20},
+            {36, 48, 4, 4, 44, 16},
+            {40, 48, 4, 4, 48, 16},
+            {32, 52, 4, 12, 48, 20},
+            {36, 52, 4, 12, 44, 20},
+            {40, 52, 4, 12, 40, 20},
+            {44, 52, 4, 12, 52, 20},
+        };
+        for (int c = 0; c < copies.length; c++) {
+            int dx = copies[c][0], dy = copies[c][1], w = copies[c][2];
+            int h = copies[c][3], sx = copies[c][4], sy = copies[c][5];
+            for (int i = 0; i < w; i++) {
+                for (int j = 0; j < h; j++) {
+                    dst.setRGB(dx + i, dy + j, src.getRGB(sx + w - 1 - i, sy + j));
+                }
+            }
+        }
+        if (normalize) {
+            forceOpaque(dst, 0, 0, 32, 16);
+            clearAlphaIfSolid(dst, 32, 0, 64, 32);
+            forceOpaque(dst, 0, 16, 64, 32);
+            clearAlphaIfSolid(dst, 0, 32, 16, 48);
+            clearAlphaIfSolid(dst, 16, 32, 40, 48);
+            clearAlphaIfSolid(dst, 40, 32, 56, 48);
+            clearAlphaIfSolid(dst, 0, 48, 16, 64);
+            forceOpaque(dst, 16, 48, 48, 64);
+            clearAlphaIfSolid(dst, 48, 48, 64, 64);
+        }
+        return dst;
+    }
+
+    /** Left leg/arm bottom quads (rows 48-52), rotated like rotateBottomTX does for the upper half. */
+    public static void rotateBottomLower(ImageUtils img) {
+        // left leg bottom
+        img.setArea(24, 48, img.crop(24, 48, 4, 4).flip(false, true).getImage());
+        // left arm bottom
+        img.setArea(40, 48, img.crop(40, 48, 4, 4).flip(false, true).getImage());
+        // A-route layer boxes: the five 1.8 layer bands' bottom quads follow
+        // the same client convention as the base bands (steve geometry; the
+        // slim 1px shift of the right-arm bottom is tolerated, as for bases)
+        img.setArea(28, 32, img.crop(28, 32, 8, 4).flip(false, true).getImage());
+        img.setArea(48, 32, img.crop(48, 32, 4, 4).flip(false, true).getImage());
+        img.setArea(8, 32, img.crop(8, 32, 4, 4).flip(false, true).getImage());
+        img.setArea(56, 48, img.crop(56, 48, 4, 4).flip(false, true).getImage());
+        img.setArea(8, 48, img.crop(8, 48, 4, 4).flip(false, true).getImage());
+    }
+
+    private static void forceOpaque(BufferedImage img, int x1, int y1, int x2, int y2) {
+        for (int x = x1; x < x2; x++) {
+            for (int y = y1; y < y2; y++) {
+                img.setRGB(x, y, img.getRGB(x, y) | 0xFF000000);
+            }
+        }
+    }
+
+    /** 1.8 semantics: strip alpha only when the band has no translucent pixel at all. */
+    private static void clearAlphaIfSolid(BufferedImage img, int x1, int y1, int x2, int y2) {
+        for (int x = x1; x < x2; x++) {
+            for (int y = y1; y < y2; y++) {
+                if ((img.getRGB(x, y) >> 24 & 0xFF) < 128) {
+                    return;
+                }
+            }
+        }
+        for (int x = x1; x < x2; x++) {
+            for (int y = y1; y < y2; y++) {
+                img.setRGB(x, y, img.getRGB(x, y) & 0xFFFFFF);
+            }
+        }
+    }
+
     public static void rotateBottomTX(ImageUtils img) {
         // bottom head
         img.setArea(16, 0, img.crop(16, 0, 8, 8).flip(false, true).getImage());
@@ -90,6 +399,27 @@ public class SkinUtils {
         img.setArea(48, 16, img.crop(48, 16, 4, 4).flip(false, true).getImage());
         // bottom torso
         img.setArea(28, 16, img.crop(28, 16, 8, 4).flip(false, true).getImage());
+    }
+
+    /**
+     * skin64 mode: bake the five 1.8 layer bands onto their base bands with
+     * alpha-over (the classic model only renders the hat as a real overlay
+     * box). The left-limb layers land in the lower half, where the surgery
+     * moved the left boxes to. src/dst regions are pairwise disjoint, so the
+     * order below is irrelevant.
+     */
+    public static ImageUtils overlayLayers64(ImageUtils img) {
+        // torso layer (16,32)-(40,48) -> torso base
+        img.setArea(16, 16, img.crop(16, 32, 24, 16).getImage(), false);
+        // right arm layer (40,32)-(56,48) -> right arm base
+        img.setArea(40, 16, img.crop(40, 32, 16, 16).getImage(), false);
+        // right leg layer (0,32)-(16,48) -> right leg base
+        img.setArea(0, 16, img.crop(0, 32, 16, 16).getImage(), false);
+        // left arm layer (32,32)-(48,48) -> left arm base (32,48)
+        img.setArea(32, 48, img.crop(32, 32, 16, 16).getImage(), false);
+        // left leg layer (48,48)-(64,64) -> left leg base (16,48)
+        img.setArea(16, 48, img.crop(48, 48, 16, 16).getImage(), false);
+        return img;
     }
 
     public static ImageUtils overlay64to32(ImageUtils img) {

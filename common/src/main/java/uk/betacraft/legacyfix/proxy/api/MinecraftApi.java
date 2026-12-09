@@ -98,9 +98,11 @@ public class MinecraftApi {
                 cape = null;
             }
 
-            boolean isAlex = skinObj.has("metadata"); // watch if this gets more features in the future
+            boolean hasModel = skinObj.has("metadata");
+            boolean isAlex = hasModel
+                && skinObj.getJSONObject("metadata").optString("model").equals("slim");
 
-            return new SkinData(skin, cape, isAlex);
+            return new SkinData(skin, cape, isAlex, hasModel);
         } catch (Throwable t) {
             String message = t.getMessage();
 
@@ -130,11 +132,20 @@ public class MinecraftApi {
         public byte[] skin;
         public byte[] cape;
         public boolean alex;
+        // true when the profile carried a model metadata flag, so alex is a
+        // definitive steve/slim answer; false means "unknown" and consumers
+        // must fall back to pixel detection
+        public boolean modelKnown;
 
         public SkinData(byte[] skin, byte[] cape, boolean alex) {
+            this(skin, cape, alex, false);
+        }
+
+        public SkinData(byte[] skin, byte[] cape, boolean alex, boolean modelKnown) {
             this.skin = skin;
             this.cape = cape;
             this.alex = alex;
+            this.modelKnown = modelKnown;
         }
     }
 }

@@ -71,14 +71,15 @@ public class ProfileHandler extends HandlerBase {
         }
 
         JSONObject skinJson = texturesJson.getJSONObject("textures").getJSONObject("SKIN");
-        boolean alex = skinJson.has("metadata") && skinJson.getJSONObject("metadata").optString("model").equals("slim");
+        boolean hasModel = skinJson.has("metadata");
+        boolean alex = hasModel && skinJson.getJSONObject("metadata").optString("model").equals("slim");
         String skinUrl = skinJson.getString("url");
 
         Request req = new Request();
         req.setUrl(skinUrl);
         WebData data = RequestUtil.performRawGETRequest(req);
 
-        MinecraftApi.SkinData skinData = new MinecraftApi.SkinData(data.getData(), null, alex);
+        MinecraftApi.SkinData skinData = new MinecraftApi.SkinData(data.getData(), null, alex, hasModel);
 
         byte[] fixed = SkinUtils.getFixedSkin(skinData);
 

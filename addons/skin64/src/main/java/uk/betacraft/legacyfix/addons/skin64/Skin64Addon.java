@@ -235,8 +235,10 @@ public class Skin64Addon extends Addon {
         // 64x64 sheets still need the pixel rotation (SkinUtils.rotateBottomLower).
         // overlayOuterBodyToBase STAYS as a user opt-in: SkinUtils.overlayLayers64
         // bakes the five 1.8 layer bands onto their base bands (the classic model
-        // has no boxes for them beyond the hat). Alex->Steve and the pre-0.24
-        // head-layer merge stay too. Capes need nothing: 64x32 in every era.
+        // has no boxes for them beyond the hat). Alex->Steve must NOT run on the
+        // skin64 path: the armed client renders slim natively, and the steve bake
+        // shifts the 3px arm bands (SkinUtils.getFixedSkin SKIN64 branch). The
+        // pre-0.24 head-layer merge stays. Capes need nothing: 64x32 in every era.
         Agent.removeSetting("lf.proxy.serveAs64x32");
         Agent.setSetting("lf.skin64.active", true);
         if ("C".equals(era)) {

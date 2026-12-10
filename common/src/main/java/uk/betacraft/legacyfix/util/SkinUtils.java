@@ -136,9 +136,10 @@ public class SkinUtils {
                     if (ROTATE_BOTTOM_TEXTURES && !modern) {
                         rotateBottomTX(img);
                     }
-                    if (CONVERT_ALEX_TO_STEVE && skinData.alex) {
-                        alexToSteve(img);
-                    }
+                    // NO alex->steve bake here: a skin64-armed client renders
+                    // slim geometry natively (the width rides lf$slimW into the
+                    // model ctor). Re-laying a slim sheet into 4px steve arm
+                    // positions would shift the 3px bands the slim boxes sample.
                     if (!tall) {
                         img = new ImageUtils(upgrade64(img.getImage(), true));
                     } else if (ROTATE_BOTTOM_TEXTURES && !modern) {
@@ -415,10 +416,10 @@ public class SkinUtils {
         img.setArea(40, 16, img.crop(40, 32, 16, 16).getImage(), false);
         // right leg layer (0,32)-(16,48) -> right leg base
         img.setArea(0, 16, img.crop(0, 32, 16, 16).getImage(), false);
-        // left arm layer (32,32)-(48,48) -> left arm base (32,48)
-        img.setArea(32, 48, img.crop(32, 32, 16, 16).getImage(), false);
-        // left leg layer (48,48)-(64,64) -> left leg base (16,48)
-        img.setArea(16, 48, img.crop(48, 48, 16, 16).getImage(), false);
+        // left arm layer (48,48)-(64,64) -> left arm base (32,48)
+        img.setArea(32, 48, img.crop(48, 48, 16, 16).getImage(), false);
+        // left leg layer (0,48)-(16,64) -> left leg base (16,48)
+        img.setArea(16, 48, img.crop(0, 48, 16, 16).getImage(), false);
         return img;
     }
 

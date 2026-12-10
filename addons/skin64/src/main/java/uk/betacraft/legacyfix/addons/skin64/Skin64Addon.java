@@ -83,6 +83,19 @@ public class Skin64Addon extends Addon {
             "com.mojang.minecraft.a.b", "com.mojang.minecraft.a.k", "com.mojang.minecraft.a.n",
             "com.mojang.minecraft.a.l", "com.mojang.minecraft.a.i", "com.mojang.minecraft.mob.HumanoidMob",
             "com.mojang.minecraft.b.a"},
+        {"c0.24_st_03", "0b387d2087edda894fae4af00de5ac202dbffa7c",
+            "com.mojang.minecraft.d.a", "com.mojang.minecraft.d.h", "com.mojang.minecraft.d.j",
+            "com.mojang.minecraft.d.i", "com.mojang.minecraft.d.g", "com.mojang.minecraft.mob.HumanoidMob",
+            "com.mojang.minecraft.a.a"},
+        // era A0 (0.0.18a .. 0.0.23a): single-layer character pipeline, no face
+        // class (the UV division lives in the cube's own display-list bake);
+        // the render slot pins the applet class holding the player model site
+        {"c0.0.23a_01", "b9884f960f2b28a36b34db3447963f1ff4058aa4",
+            "java.lang.Object", "com.mojang.minecraft.character.a", "com.mojang.minecraft.character.c",
+            "com.mojang.minecraft.character.e", "", "com.mojang.minecraft.k", "com.mojang.minecraft.a.a"},
+        {"c0.0.18a_02", "a78468abd491d6c661c000f60d6270a692ba4710",
+            "java.lang.Object", "com.mojang.minecraft.character.a", "com.mojang.minecraft.character.d",
+            "com.mojang.minecraft.character.e", "", "com.mojang.minecraft.d", "com.mojang.minecraft.a.a"},
         {"in_20100223", "801ce486bb7fd1b43a56bc5d226dfb1370c08678",
             "net.minecraft.client.b.l", "net.minecraft.client.b.h", "net.minecraft.client.b.c",
             "net.minecraft.client.b.j", "net.minecraft.client.b.i", "net.minecraft.client.a.a.g",
@@ -207,12 +220,13 @@ public class Skin64Addon extends Addon {
         // models are built in holder-class ctor/<clinit> sites instead of a
         // render ctor, so the classic gate only runs when the indev plan fails.
         String[] slimHolders = null;
-        if (!"C".equals(era) && modelAt >= 0 && renderAt >= 0) {
+        if (!"C".equals(era) && !"A0".equals(era) && modelAt >= 0 && renderAt >= 0) {
             slimSecond = slimPlan(files[modelAt], files[renderAt], model, cube);
         }
-        if (slimSecond == null && !"C".equals(era) && modelAt >= 0) {
+        if (slimSecond == null && !"C".equals(era) && !"A0".equals(era) && modelAt >= 0) {
             slimHolders = slimPlanClassic(files, names, n, model, cube);
         }
+        boolean slimA0 = "A0".equals(era) && modelAt >= 0 && renderAt >= 0 && a0SlimPlan(files[modelAt], cube);
 
         // Handover to the proxy: the client will read the full sheet, so drop the
         // downgrade switches before SkinUtils snapshots them. Bottom-face rotation
@@ -239,6 +253,25 @@ public class Skin64Addon extends Addon {
         // texman: every ImageIO.read is followed by SkinUtils.upgradeIfNeeded,
         // which only touches whitelisted 64x32 sheets. cube/render keep the
         // load-time confirmation log (the scan proved them from the same bytes).
+        if ("A0".equals(era)) {
+            // single-layer character pipeline: the v divisor lives in the cube's
+            // display-list bake (global 32->64, the texman whitelist guarantees
+            // 64-tall sheets), the left boxes move by pivot sign, and the slim
+            // width rides the applet's model ctor site.
+            pool.addCtTransformer(cube, Skin64Surgery.a0CubeSurgery());
+            pool.addCtTransformer(model, Skin64Surgery.a0ModelSurgery(cube, slimA0 ? 1 : 0));
+            pool.addCtTransformer(texman, texmanSurgery());
+            if (converter != null) {
+                pool.addCtTransformer(converter, Skin64Surgery.converterSurgery());
+            }
+            if (slimA0) {
+                pool.addCtTransformer(render, Skin64Surgery.a0HolderSurgery(model));
+                Logger.info("[skin64] slim route armed (A0): " + model + " gains (I)V, ctor site in " + render + ".");
+            } else {
+                Logger.info("[skin64] A0 slim anchors absent, player models stay 4px.");
+            }
+            return;
+        }
         if (!"C".equals(era)) {
             pool.addCtTransformer(face, faceSurgery());
             pool.addCtTransformer(model, modelSurgery(face, cube,
@@ -293,6 +326,10 @@ public class Skin64Addon extends Addon {
         }
 
         if (faceIdx.size() == 0) {
+            String[] a0 = resolveA0(files, names, n);
+            if (a0 != null) {
+                return a0;
+            }
             return resolveEraC(files, names, n);
         }
         if (faceIdx.size() != 1) {
@@ -456,6 +493,235 @@ public class Skin64Addon extends Addon {
             + " texman=" + texman + " converter=" + (converter != null ? converter : "none"));
 
         return new String[]{base, model, cube, vertex, face, render, texman, converter, era};
+    }
+
+    /**
+     * Era A0 (0.0.18a .. 0.0.23a): the single-layer character pipeline. No class
+     * carries the face float triple (the UV division lives inside the cube's own
+     * display-list bake), so the era A anchor is absent. Anchors: cube = the
+     * unique class with an (II)V ctor, an (FFFIII)V addBox and both the
+     * 64.0f-fdiv and 32.0f-fdiv sites; model = the unique 6-cube-field class
+     * whose ctor builds 6 boxes; holder (render slot) = the unique class with
+     * exactly one "new model; invokespecial &lt;init&gt;:()V" site in a ctor (the
+     * applet; the Zombie static site lives in &lt;clinit&gt; and is left alone);
+     * texman = the existing A anchor. Any ambiguity returns null and the caller
+     * falls through to era C.
+     */
+    private static String[] resolveA0(ClassFile[] files, String[] names, int n) {
+        try {
+            ArrayList cubeIdx = new ArrayList();
+            for (int i = 0; i < n; i++) {
+                if (isA0Cube(files[i])) {
+                    cubeIdx.add(new Integer(i));
+                }
+            }
+            if (cubeIdx.size() != 1) {
+                return null;
+            }
+            int cubeAt = ((Integer) cubeIdx.get(0)).intValue();
+            String cube = names[cubeAt];
+            String cubeDesc = "L" + cube.replace('.', '/') + ";";
+
+            ArrayList modelIdx = new ArrayList();
+            for (int i = 0; i < n; i++) {
+                if (countFields(files[i], cubeDesc) == 6 && hasA0ModelCtor(files[i], cube)) {
+                    modelIdx.add(new Integer(i));
+                }
+            }
+            if (modelIdx.size() != 1) {
+                return null;
+            }
+            String model = names[((Integer) modelIdx.get(0)).intValue()];
+
+            // vertex: the cube array field whose element type declares (FFFFF)V
+            String vertex = null;
+            Iterator fs = files[cubeAt].getFields().iterator();
+            while (fs.hasNext()) {
+                FieldInfo fi = (FieldInfo) fs.next();
+                String d = fi.getDescriptor();
+                if (d.length() == 0 || d.charAt(0) != '[') {
+                    continue;
+                }
+                String el = d.substring(1);
+                if (el.length() > 1 && el.charAt(0) == 'L' && el.charAt(el.length() - 1) == ';') {
+                    el = el.substring(1, el.length() - 1);
+                }
+                el = el.replace('/', '.');
+                for (int i = 0; i < n; i++) {
+                    if (names[i].equals(el) && hasCtor(files[i], "(FFFFF)V")) {
+                        vertex = el;
+                        break;
+                    }
+                }
+            }
+            if (vertex == null) {
+                return null;
+            }
+
+            ArrayList holderIdx = new ArrayList();
+            for (int i = 0; i < n; i++) {
+                if (names[i].equals(model)) {
+                    continue;
+                }
+                if (countA0Sites(files[i], model) == 1) {
+                    holderIdx.add(new Integer(i));
+                }
+            }
+            if (holderIdx.size() != 1) {
+                return null;
+            }
+            String holder = names[((Integer) holderIdx.get(0)).intValue()];
+
+            String base = null;
+            for (int i = 0; i < n; i++) {
+                if (names[i].equals(model)) {
+                    base = files[i].getSuperclass();
+                    if (base != null) {
+                        base = base.replace('/', '.');
+                    }
+                    break;
+                }
+            }
+
+            ArrayList texIdx = new ArrayList();
+            for (int i = 0; i < n; i++) {
+                if (isTexman(files[i])) {
+                    texIdx.add(new Integer(i));
+                }
+            }
+            if (texIdx.size() != 1) {
+                return null;
+            }
+            String texman = names[((Integer) texIdx.get(0)).intValue()];
+
+            String converter = resolveConverter(files, names, n);
+
+            Logger.info("[skin64] resolved by structure (era A0): base=" + base + " model=" + model
+                + " cube=" + cube + " vertex=" + vertex + " holder=" + holder + " texman=" + texman
+                + " converter=" + (converter != null ? converter : "none"));
+            return new String[]{base, model, cube, vertex, null, holder, texman, converter, "A0"};
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** A0 cube: (II)V ctor + (FFFIII)V addBox + both UV divisor sites (64.0f and 32.0f fdiv). */
+    private static boolean isA0Cube(ClassFile cf) {
+        try {
+            if (!hasCtor(cf, "(II)V")) {
+                return false;
+            }
+            boolean add = false;
+            Iterator ms = cf.getMethods().iterator();
+            while (ms.hasNext()) {
+                if ("(FFFIII)V".equals(((MethodInfo) ms.next()).getDescriptor())) {
+                    add = true;
+                    break;
+                }
+            }
+            if (!add) {
+                return false; // descriptor-only early exit: era C jars never reach the code scan
+            }
+            int u = 0, v = 0;
+            ms = cf.getMethods().iterator();
+            while (ms.hasNext()) {
+                CodeAttribute ca = ((MethodInfo) ms.next()).getCodeAttribute();
+                if (ca != null) {
+                    int[] c = countDivSites(ca, cf.getConstPool());
+                    u += c[0];
+                    v += c[1];
+                }
+            }
+            return u >= 1 && v >= 1;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** {64.0f-fdiv, 32.0f-fdiv} site counts in one code attribute. */
+    private static int[] countDivSites(CodeAttribute ca, ConstPool cp) throws Exception {
+        int[] out = new int[2];
+        CodeIterator ci = ca.iterator();
+        int prev = -1;
+        while (ci.hasNext()) {
+            int p = ci.next();
+            int op = ci.byteAt(p);
+            if (op == 110 && prev >= 0) {
+                out[prev]++;
+            }
+            prev = -1;
+            int idx = -1;
+            if (op == 18) {
+                idx = ci.signedByteAt(p + 1) & 0xFF;
+            } else if (op == 19) {
+                idx = ci.u16bitAt(p + 1);
+            }
+            if (idx >= 0 && cp.getTag(idx) == ConstPool.CONST_Float) {
+                float f = cp.getFloatInfo(idx);
+                if (f == 64.0f) {
+                    prev = 0;
+                } else if (f == 32.0f) {
+                    prev = 1;
+                }
+            }
+        }
+        return out;
+    }
+
+    /** A0 model ctor: a constructor building exactly 6 cube boxes. */
+    private static boolean hasA0ModelCtor(ClassFile cf, String cube) {
+        try {
+            ConstPool cp = cf.getConstPool();
+            Iterator ms = cf.getMethods().iterator();
+            while (ms.hasNext()) {
+                MethodInfo mi = (MethodInfo) ms.next();
+                if (mi.isConstructor() && mi.getCodeAttribute() != null
+                    && countBoxInits(cp, mi.getCodeAttribute(), cube) == 6) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** A0 model ctor sites in ctors only: new model; dup; invokespecial model.&lt;init&gt;:()V. */
+    private static int countA0Sites(ClassFile cf, String model) {
+        int c = 0;
+        try {
+            ConstPool cp = cf.getConstPool();
+            Iterator ms = cf.getMethods().iterator();
+            while (ms.hasNext()) {
+                MethodInfo mi = (MethodInfo) ms.next();
+                if (!mi.isConstructor() || mi.getCodeAttribute() == null) {
+                    continue;
+                }
+                c += Skin64Surgery.a0Sites(mi.getCodeAttribute(), cp, model).size();
+            }
+        } catch (Exception e) {
+            return -1;
+        }
+        return c;
+    }
+
+    /** A0 slim viability: the surgical-shape ctor carries 2 arm width sites and the +-5/2/0 pivot pair. */
+    private static boolean a0SlimPlan(ClassFile mcf, String cube) {
+        try {
+            ConstPool cp = mcf.getConstPool();
+            Iterator ms = mcf.getMethods().iterator();
+            while (ms.hasNext()) {
+                MethodInfo mi = (MethodInfo) ms.next();
+                if (mi.isConstructor() && mi.getCodeAttribute() != null
+                    && countBoxInits(cp, mi.getCodeAttribute(), cube) == 6) {
+                    return Skin64Surgery.a0ArmWidthSites(cp, mi.getCodeAttribute(), cube).size() == 2
+                        && Skin64Surgery.armRotYLoads(cp, mi.getCodeAttribute(), cube).size() == 2;
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**

@@ -54,7 +54,11 @@ shadowJar {
     exclude 'javassist/convert/**'
     exclude 'javassist/bytecode/analysis/**'
 
-    relocate 'javassist', 'uk.betacraft.legacyfix.shadow.javassist'
+    // NOTE: do NOT relocate javassist here. The fork's addons (skin64, fullscreen)
+    // are built `compileOnly` against plain javassist and resolve javassist.CtClass
+    // at runtime through the agent jar (AddonLoader's URLClassLoader parent). The
+    // upstream "relocate shaded libs" change relocating javassist breaks every
+    // javassist-using addon with NoClassDefFoundError: javassist/CtClass.
     relocate 'org.json', 'uk.betacraft.legacyfix.shadow.org.json'
 
     manifest {

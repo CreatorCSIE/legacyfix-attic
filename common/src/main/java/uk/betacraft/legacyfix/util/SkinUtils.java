@@ -106,6 +106,22 @@ public class SkinUtils {
         }
 
         try {
+            // Debug: force the source sheet (a colour-coded test skin measures
+            // how the client samples each band). Applied before any processing.
+            String override = Agent.getSetting("lf.proxy.overrideSkin");
+            if (override != null && skinData.skin != null) {
+                java.io.File f = new java.io.File(override);
+                if (f.isFile()) {
+                    javax.imageio.ImageIO.setUseCache(false);
+                    BufferedImage o = javax.imageio.ImageIO.read(f);
+                    if (o != null) {
+                        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                        javax.imageio.ImageIO.write(o, "png", bos);
+                        skinData.skin = bos.toByteArray();
+                        Logger.info("[skin64] getFixedSkin: source overridden by " + f);
+                    }
+                }
+            }
             if (skinData.skin != null) {
                 updateModelType(skinData);
                 ByteArrayInputStream bis = new ByteArrayInputStream(skinData.skin);
@@ -145,7 +161,7 @@ public class SkinUtils {
                     } else if (ROTATE_BOTTOM_TEXTURES && !modern) {
                         rotateBottomLower(img);
                     }
-                    return img.getInByteForm();
+                    return lf$serve(img, "skin64");
                 }
 
                 // before 14w03a
@@ -168,12 +184,36 @@ public class SkinUtils {
                     img = img.crop(0, 0, 64, 32);
                 }
 
-                return img.getInByteForm();
+                return lf$serve(img, "classic");
             }
         } catch (Throwable t) {
             Logger.error("getFixedSkin", t);
         }
         return null;
+    }
+
+    /**
+     * Debug terminal for getFixedSkin: only active when lf.skin64.dump is set.
+     * Logs the branch taken and writes the exact bytes the client receives, so
+     * live probes can diff the served sheet against the raw download.
+     */
+    private static byte[] lf$serve(ImageUtils img, String branch) throws java.io.IOException {
+        byte[] out = img.getInByteForm();
+        String dump = Agent.getSetting("lf.skin64.dump");
+        if (dump == null) {
+            return out;
+        }
+        Logger.info("[skin64] getFixedSkin branch=" + branch + " served " + out.length + " bytes");
+        try {
+            java.io.File d = new java.io.File(dump);
+            d.mkdirs();
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(new java.io.File(d, "served_last.png"));
+            fos.write(out);
+            fos.close();
+        } catch (Throwable t) {
+            Logger.error("lf$serve", t);
+        }
+        return out;
     }
 
     /**

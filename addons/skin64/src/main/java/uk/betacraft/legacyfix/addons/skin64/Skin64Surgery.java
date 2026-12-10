@@ -144,7 +144,10 @@ class Skin64Surgery {
      * the surgically-rewritten (FF)V ctor is additionally copied to a public
      * (FFI)V whose two arm boxes take the width from slot 3 (iload_3), so the
      * player render can construct 3px/4px instances without touching the
-     * original ctor semantics; the old ctors keep iconst_4 forever.
+     * original ctor semantics; the old ctors keep iconst_4 forever. The classic
+     * route (slim==2) instead copies the surgical (F)V to a public (FI)V whose
+     * arm boxes take the width from slot 2 (iload_2) - classic models have no
+     * (FF)V pair, the (F)V IS the full ctor.
      *
      * A-route (64x64 complete): five real 3D layer boxes (body/armR/armL/
      * legR/legL, 1.8 UV bands, grow = base grow + 0.25, base pivots) are
@@ -155,7 +158,7 @@ class Skin64Surgery {
      * (cube methods, showModel flag, rotation fields, box fields) are
      * discovered from the bytes; a missing anchor skips only the layers.
      */
-    static CtTransformer modelSurgery(final String face, final String cube, final boolean slim) {
+    static CtTransformer modelSurgery(final String face, final String cube, final int slim) {
         return new CtTransformer() {
             public void transform(CtClass cc) throws Exception {
                 ClassFile cf = cc.getClassFile();
@@ -537,20 +540,26 @@ class Skin64Surgery {
                     cc.addMethod(CtNewMethod.make("public void lf$setLayers(boolean on) { }", cc));
                 }
 
-                if (slim) {
-                    // copy the fully-surgicaled (FF)V ctor: identical geometry,
-                    // plus an arm-width int in slot 3 (this=0, f=1, f2=2, I=3)
+                if (slim != 0) {
+                    // slim ctor copy: indev (slim==1) copies the fully-surgicaled
+                    // (FF)V ctor to (FFI)V with the arm width in slot 3; classic
+                    // (slim==2) copies the fully-surgicaled (F)V ctor to (FI)V
+                    // with the width in slot 2 (this=0, grow=1, I=2). Geometry
+                    // identical except the arm boxes take the width from the new
+                    // slot; the old ctors keep iconst_4 forever.
+                    boolean classic = slim == 2;
+                    int wload = classic ? 28 : 29; // iload_2 : iload_3
                     MethodInfo nmi = new MethodInfo(cp, "<init>", ctor, null);
-                    nmi.setDescriptor("(FFI)V");
+                    nmi.setDescriptor(classic ? "(FI)V" : "(FFI)V");
                     nmi.setAccessFlags(AccessFlag.PUBLIC);
                     cf.addMethod(nmi);
                     CodeAttribute nca = nmi.getCodeAttribute();
-                    nca.setMaxLocals(4);
+                    nca.setMaxLocals(classic ? 3 : 4);
                     ArrayList w = armWidthSites(cp, nca, cube);
                     if (w.size() == 2) {
                         CodeIterator nci = nca.iterator();
-                        nci.writeByte(29, ((Integer) w.get(0)).intValue()); // iconst_4 -> iload_3
-                        nci.writeByte(29, ((Integer) w.get(1)).intValue());
+                        nci.writeByte(wload, ((Integer) w.get(0)).intValue()); // iconst_4 -> iload
+                        nci.writeByte(wload, ((Integer) w.get(1)).intValue());
                         // official cct armR is addBox(1-w, -2, -2, w, 12, 4):
                         // steve (w=4) keeps dx=-3 flush with the body, slim
                         // (w=3) gets dx=-2. A constant -2 would sink the steve
@@ -561,7 +570,7 @@ class Skin64Surgery {
                             int op = nca.getCode()[dxp] & 0xFF;
                             int oldLen = op == 18 ? 2 : 3;
                             byte[] ins = new byte[]{19, (byte) (idx1 >> 8), (byte) idx1,
-                                29, (byte) 134, (byte) 102}; // ldc_w 1.0f; iload_3; i2f; fsub
+                                (byte) wload, (byte) 134, (byte) 102}; // ldc_w 1.0f; iload; i2f; fsub
                             if (ins.length != oldLen) {
                                 nci.insertGap(dxp, ins.length - oldLen);
                             }
@@ -572,7 +581,8 @@ class Skin64Surgery {
                             Logger.error("skin64: armR dx anchor missing in " + cc.getName()
                                 + ", slim arms keep the steve inner edge (1px body gap).");
                         }
-                        Logger.info("[skin64] model " + cc.getName() + ": (FFI)V added, arm width -> slot 3, armR dx -> 1-w.");
+                        Logger.info("[skin64] model " + cc.getName() + ": " + (classic ? "(FI)V" : "(FFI)V")
+                            + " added, arm width -> slot " + (classic ? 2 : 3) + ", armR dx -> 1-w.");
 
                         // official slim drops the arm pivot 0.5px (y 2.0 ->
                         // 2.5, "shoulders slightly lower"); best-effort: a
@@ -586,7 +596,7 @@ class Skin64Surgery {
                             int idx05 = findFloat(cp, 0.5f);
                             byte[] ins = new byte[]{19, (byte) (idx4 >> 8), (byte) idx4,
                                 19, (byte) (idx05 >> 8), (byte) idx05,
-                                29, (byte) 134, (byte) 106, (byte) 102}; // ldc_w 4.0f; ldc_w 0.5f; iload_3; i2f; fmul; fsub
+                                (byte) wload, (byte) 134, (byte) 106, (byte) 102}; // ldc_w 4.0f; ldc_w 0.5f; iload; i2f; fmul; fsub
                             CodeIterator rci = nca.iterator();
                             for (int t = rots.size() - 1; t >= 0; t--) {
                                 int p = ((Integer) rots.get(t)).intValue();
@@ -608,24 +618,24 @@ class Skin64Surgery {
                         nca.setMaxStack(nca.getMaxStack() + 2);
                         if (layers) {
                             // the copied call lf$initLayers(f, 4) becomes
-                            // lf$initLayers(f, iload_3): width from slot 3,
+                            // lf$initLayers(f, iload): width from the new slot,
                             // armY and armR dx derive from w inside the method
                             int site = initLayersSite(cp, nca);
                             if (site > 1) {
                                 CodeIterator ici = nca.iterator();
-                                ici.writeByte(29, site - 1); // iconst_4 -> iload_3
+                                ici.writeByte(wload, site - 1); // iconst_4 -> iload
                                 Logger.info("[skin64] model " + cc.getName()
-                                    + ": (FFI)V layer width -> slot 3, armY computed from w.");
+                                    + ": slim copy layer width -> slot " + (classic ? 2 : 3) + ", armY computed from w.");
                             } else {
                                 Logger.error("skin64: initLayers site missing in " + cc.getName()
-                                    + " (FFI)V copy, slim layers keep 4px arms.");
+                                    + " slim copy, slim layers keep 4px arms.");
                             }
                         }
                     } else {
                         // anchors moved after premain said otherwise (should not
                         // happen): the ctor stays 4px, callers degrade to steve
                         Logger.error("skin64: slim arm anchors moved in " + cc.getName()
-                            + " (" + w.size() + " found), (FFI)V keeps 4px width.");
+                            + " (" + w.size() + " found), the slim ctor copy keeps 4px width.");
                     }
                 }
             }
@@ -1622,6 +1632,201 @@ class Skin64Surgery {
         Logger.info("[skin64] render " + cn + ": late-metadata model rebuild installed.");
     }
 
+    // ---- classic (pre-indev) slim route ----
+
+    /**
+     * Classic model construction sites inside one code attribute:
+     * "new model; [dup;] <const float grow>; invokespecial model.&lt;init&gt;:(F)V".
+     * Subclass super() delegations (aload_0, no new) and runtime-grow sites
+     * (fload) are not matches. Returns {invokespecialPos, putKind, growBits}
+     * with putKind 1=putfield, 2=putstatic, 0=the result is not stored to a
+     * field of this class (local/dead - rewritten but not refreshable).
+     */
+    static ArrayList classicSites(CodeAttribute ca, ConstPool cp, String model) throws Exception {
+        CodeIterator ci = ca.iterator();
+        ArrayList pList = new ArrayList();
+        ArrayList oList = new ArrayList();
+        while (ci.hasNext()) {
+            int p = ci.next();
+            pList.add(new Integer(p));
+            oList.add(new Integer(ci.byteAt(p)));
+        }
+        ArrayList out = new ArrayList();
+        int m = pList.size();
+        for (int k = 1; k < m; k++) {
+            if (iv(oList, k) != 183) {
+                continue;
+            }
+            int ip = iv(pList, k);
+            int idx = ci.u16bitAt(ip + 1);
+            if (cp.getTag(idx) != ConstPool.CONST_Methodref
+                || !model.equals(cp.getMethodrefClassName(idx))
+                || !"<init>".equals(cp.getMethodrefName(idx))
+                || !"(F)V".equals(cp.getMethodrefType(idx))) {
+                continue;
+            }
+            float g = floatLoad(cp, ci, iv(oList, k - 1), iv(pList, k - 1));
+            if (Float.isNaN(g)) {
+                continue; // grow must be a compile-time constant
+            }
+            int nk = iv(oList, k - 2) == 89 ? k - 3 : k - 2; // new is 2 back, 3 behind a dup
+            if (nk < 0 || iv(oList, nk) != 187) {
+                continue;
+            }
+            if (!model.equals(cp.getClassInfo(ci.u16bitAt(iv(pList, nk) + 1)).replace('/', '.'))) {
+                continue;
+            }
+            int put = k + 1 < m ? iv(oList, k + 1) : -1;
+            int kind = put == 181 ? 1 : (put == 179 ? 2 : 0);
+            out.add(new int[]{ip, kind, Float.floatToIntBits(g)});
+        }
+        return out;
+    }
+
+    /**
+     * Classic holder surgery (registered on every class the premain scan found
+     * model ctor sites in): each "new model; grow; invokespecial (F)V" becomes
+     * "new model; grow; getstatic SkinUtils.lf$slimW; invokespecial (FI)V", and
+     * the width decision (ensureSlim) is forced to the method entry so it
+     * exists before the first model is built. Sites that store the model to a
+     * field of this class additionally gain the late-metadata rebuild: static
+     * lf$refresh() re-constructs those fields with the current width (the
+     * classic model cache / HumanoidMob statics). Instance-snapshot holders are
+     * a known limitation: freshly spawned mobs pick the new width up.
+     */
+    static CtTransformer classicSlimSurgery(final String model, final String cube) {
+        return new CtTransformer() {
+            public void transform(CtClass cc) throws Exception {
+                ClassFile cf = cc.getClassFile();
+                ConstPool cp = cf.getConstPool();
+                int fiMref = cp.addMethodrefInfo(cp.addClassInfo(model.replace('.', '/')),
+                    cp.addNameAndTypeInfo("<init>", "(FI)V"));
+                int sfref = cp.addFieldrefInfo(
+                    cp.addClassInfo("uk/betacraft/legacyfix/util/SkinUtils"), "lf$slimW", "I");
+                int esref = cp.addMethodrefInfo(
+                    cp.addClassInfo("uk/betacraft/legacyfix/util/SkinUtils"),
+                    cp.addNameAndTypeInfo("ensureSlim", "()V"));
+                ArrayList fieldSites = new ArrayList(); // {fieldName, Boolean isStatic, Float grow}
+                int patched = 0;
+                Iterator ms = cf.getMethods().iterator();
+                while (ms.hasNext()) {
+                    MethodInfo mi = (MethodInfo) ms.next();
+                    if (!mi.isConstructor() && !"<clinit>".equals(mi.getName())) {
+                        continue;
+                    }
+                    CodeAttribute ca = mi.getCodeAttribute();
+                    if (ca == null) {
+                        continue;
+                    }
+                    ArrayList sites = classicSites(ca, cp, model);
+                    if (sites.isEmpty()) {
+                        continue;
+                    }
+                    CodeIterator ci = ca.iterator();
+                    for (int k = sites.size() - 1; k >= 0; k--) {
+                        int[] s = (int[]) sites.get(k);
+                        int p = s[0];
+                        ci.insertGap(p, 3);
+                        ci.writeByte(178, p);      // getstatic SkinUtils.lf$slimW
+                        ci.write16bit(sfref, p + 1);
+                        ci.write16bit(fiMref, p + 4); // invokespecial operand, shifted +3
+                        if (s[1] != 0) {
+                            // the put follows the shifted invokespecial: opcode p+6, operand p+7
+                            int fr = ci.u16bitAt(p + 7);
+                            fieldSites.add(new Object[]{cp.getFieldrefName(fr),
+                                new Boolean(s[1] == 2), new Float(Float.intBitsToFloat(s[2]))});
+                        }
+                    }
+                    // the width decision must exist BEFORE the first model is built
+                    ci.insertGap(0, 3);
+                    ci.writeByte(184, 0);          // invokestatic SkinUtils.ensureSlim
+                    ci.write16bit(esref, 1);
+                    ca.setMaxStack(ca.getMaxStack() + 1);
+                    patched += sites.size();
+                }
+                if (patched == 0) {
+                    return;
+                }
+                if (!fieldSites.isEmpty()) {
+                    try {
+                        installClassicRefresh(cc, model, fieldSites);
+                    } catch (Throwable t) {
+                        Logger.error("skin64: classic refresh install failed in " + cc.getName()
+                            + ", late-metadata rebuild unavailable (steve-time initial width still applies).", t);
+                    }
+                }
+                Logger.info("[skin64] classic slim: " + cc.getName() + ": " + patched
+                    + " model ctor site(s) -> (FI)V w/ SkinUtils.lf$slimW.");
+            }
+        };
+    }
+
+    /**
+     * Late-metadata rebuild for a classic holder: lf$refresh() reconstructs the
+     * model(s) this class stores in its fields (static or, for the model-cache
+     * shape, in the single captured instance) with the current lf$slimW. The
+     * (FI)V ctor is not visible to the javassist compile (the model class was
+     * detached after its own transform), so the ctor is recovered reflectively
+     * at runtime, exactly like the indev installRefresh does.
+     */
+    private static void installClassicRefresh(CtClass cc, String model, ArrayList fieldSites) throws Exception {
+        boolean needHolder = false;
+        for (int i = 0; i < fieldSites.size(); i++) {
+            Object[] s = (Object[]) fieldSites.get(i);
+            if (!((Boolean) s[1]).booleanValue()) {
+                needHolder = true;
+            }
+        }
+        ClassPool pool = cc.getClassPool();
+        CtField lw = new CtField(CtClass.intType, "lf$lastW", cc);
+        lw.setModifiers(Modifier.STATIC);
+        cc.addField(lw);
+        if (needHolder) {
+            CtField hd = new CtField(pool.get("java.lang.Object"), "lf$holder", cc);
+            hd.setModifiers(Modifier.STATIC);
+            cc.addField(hd);
+        }
+        String cn = cc.getName();
+        StringBuffer b = new StringBuffer();
+        b.append("public static void lf$refresh() { int w = uk.betacraft.legacyfix.util.SkinUtils.lf$slimW; if (w == lf$lastW) return; ");
+        if (needHolder) {
+            b.append("Object t = lf$holder; if (t == null) return; ");
+        }
+        b.append("java.lang.reflect.Constructor mc; ");
+        for (int i = 0; i < fieldSites.size(); i++) {
+            b.append("java.lang.Object m").append(i).append("; ");
+        }
+        b.append("try { mc = Class.forName(\"").append(model)
+            .append("\").getConstructor(new Class[]{Float.TYPE, Integer.TYPE}); ");
+        for (int i = 0; i < fieldSites.size(); i++) {
+            Object[] s = (Object[]) fieldSites.get(i);
+            b.append("m").append(i).append(" = mc.newInstance(new Object[]{new Float(")
+                .append(s[2]).append("f), new Integer(w)}); ");
+        }
+        b.append("} catch (Exception e0) { return; }");
+        for (int i = 0; i < fieldSites.size(); i++) {
+            Object[] s = (Object[]) fieldSites.get(i);
+            b.append("try { java.lang.reflect.Field f").append(i).append(" = Class.forName(\"").append(cn)
+                .append("\").getDeclaredField(\"").append(s[0])
+                .append("\"); f").append(i).append(".setAccessible(true); f").append(i)
+                .append(".set(").append(((Boolean) s[1]).booleanValue() ? "null" : "t")
+                .append(", m").append(i).append("); } catch (Exception e1) { return; } ");
+        }
+        b.append("lf$lastW = w; }");
+        cc.addMethod(CtNewMethod.make(b.toString(), cc));
+
+        if (needHolder) {
+            CtConstructor[] cs = cc.getConstructors();
+            for (int k = 0; k < cs.length; k++) {
+                cs[k].insertAfter("lf$holder = this; lf$lastW = uk.betacraft.legacyfix.util.SkinUtils.lf$slimW;");
+            }
+        }
+        cc.makeClassInitializer().insertAfter(
+            "uk.betacraft.legacyfix.util.SkinUtils.lf$renderClass = " + cn + ".class;");
+        Logger.info("[skin64] classic refresh installed on " + cn + " (" + fieldSites.size()
+            + " field site(s)" + (needHolder ? ", instance-cached" : ", static") + ").");
+    }
+
     // ---- slim route anchors ----
 
     /**
@@ -1665,7 +1870,7 @@ class Skin64Surgery {
                 continue;
             }
             int wop = ((Integer) oList.get(k - 4)).intValue();
-            if (wop != 7 && wop != 29) { // width: iconst_4 (7, original) or iload_3 (29, slim copy)
+            if (wop != 7 && wop != 29 && wop != 28) { // width: iconst_4 (7, original), iload_3 (29, indev copy) or iload_2 (28, classic copy)
                 continue;
             }
             float dz = ldcFloat(cp, ci, ((Integer) oList.get(k - 5)).intValue(),
@@ -1674,10 +1879,10 @@ class Skin64Surgery {
                 ((Integer) pList.get(k - 6)).intValue());
             int dxop = ((Integer) oList.get(k - 7)).intValue();
             float dx = ldcFloat(cp, ci, dxop, ((Integer) pList.get(k - 7)).intValue());
-            // armR dx may already be the width expression (ldc 1.0f; iload_3; i2f; fsub)
+            // armR dx may already be the width expression (ldc 1.0f; iload; i2f; fsub)
             boolean dxExpr = dxop == 102 && k >= 10
                 && ((Integer) oList.get(k - 8)).intValue() == 134
-                && ((Integer) oList.get(k - 9)).intValue() == 29
+                && (((Integer) oList.get(k - 9)).intValue() == 29 || ((Integer) oList.get(k - 9)).intValue() == 28)
                 && ldcFloat(cp, ci, ((Integer) oList.get(k - 10)).intValue(),
                     ((Integer) pList.get(k - 10)).intValue()) == 1.0f;
             if (dy == -2.0f && dz == -2.0f && (dxExpr || dx == -3.0f || dx == -1.0f || dx == -2.0f)) {
@@ -1719,7 +1924,7 @@ class Skin64Surgery {
                 continue;
             }
             int wop = ((Integer) oList.get(k - 4)).intValue();
-            if (wop != 7 && wop != 29) {
+            if (wop != 7 && wop != 29 && wop != 28) {
                 continue;
             }
             float dz = ldcFloat(cp, ci, ((Integer) oList.get(k - 5)).intValue(),

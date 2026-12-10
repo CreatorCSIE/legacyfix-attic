@@ -202,9 +202,16 @@ public class Skin64Addon extends Addon {
             }
         }
         // slim needs the Era A/B (FF)V/(F)V ctor pair; era C's renderer has no
-        // such shape and stays skeleton-only by design
+        // such shape and stays skeleton-only by design. Classic (pre-indev)
+        // clients have no (FF)V at all - the (F)V IS the full ctor and the
+        // models are built in holder-class ctor/<clinit> sites instead of a
+        // render ctor, so the classic gate only runs when the indev plan fails.
+        String[] slimHolders = null;
         if (!"C".equals(era) && modelAt >= 0 && renderAt >= 0) {
             slimSecond = slimPlan(files[modelAt], files[renderAt], model, cube);
+        }
+        if (slimSecond == null && !"C".equals(era) && modelAt >= 0) {
+            slimHolders = slimPlanClassic(files, names, n, model, cube);
         }
 
         // Handover to the proxy: the client will read the full sheet, so drop the
@@ -234,7 +241,8 @@ public class Skin64Addon extends Addon {
         // load-time confirmation log (the scan proved them from the same bytes).
         if (!"C".equals(era)) {
             pool.addCtTransformer(face, faceSurgery());
-            pool.addCtTransformer(model, modelSurgery(face, cube, slimSecond != null));
+            pool.addCtTransformer(model, modelSurgery(face, cube,
+                slimSecond != null ? 1 : (slimHolders != null ? 2 : 0)));
         } else {
             pool.addCtTransformer(model, Skin64Surgery.modelSurgeryC(cube));
         }
@@ -249,6 +257,16 @@ public class Skin64Addon extends Addon {
         if (slimSecond != null) {
             pool.addCtTransformer(render, renderSurgery(model, cube, base, slimSecond.floatValue()));
             Logger.info("[skin64] slim route armed: " + model + " gains (FFI)V, 3 ctor sites in " + render + ".");
+        } else if (slimHolders != null) {
+            StringBuffer hs = new StringBuffer();
+            for (int i = 0; i < slimHolders.length; i++) {
+                if (i > 0) {
+                    hs.append(", ");
+                }
+                hs.append(slimHolders[i]);
+                pool.addCtTransformer(slimHolders[i], Skin64Surgery.classicSlimSurgery(model, cube));
+            }
+            Logger.info("[skin64] slim route armed (classic): " + model + " gains (FI)V, ctor sites in " + hs + ".");
         } else {
             Logger.info("[skin64] slim anchors absent, player models stay 4px.");
         }
@@ -541,7 +559,7 @@ public class Skin64Addon extends Addon {
         return Skin64Surgery.faceSurgery();
     }
 
-    private CtTransformer modelSurgery(final String face, final String cube, final boolean slim) {
+    private CtTransformer modelSurgery(final String face, final String cube, final int slim) {
         return Skin64Surgery.modelSurgery(face, cube, slim);
     }
 
@@ -597,6 +615,83 @@ public class Skin64Addon extends Addon {
                 return null;
             }
             return new Float(second);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Classic (pre-indev) slim viability: the model has no (FF)V ctor - the
+     * (F)V IS the full 7-box ctor with exactly two arm width sites - and the
+     * player models are built at "new model; &lt;const grow&gt;; invokespecial
+     * model.&lt;init&gt;:(F)V" sites inside holder ctors/&lt;clinit&gt; (the
+     * classic model cache, HumanoidMob statics, the applet's dead store).
+     * Gate: 1..3 such sites jar-wide, all with a constant grow. Returns the
+     * holder class names or null to stay off.
+     */
+    private static String[] slimPlanClassic(ClassFile[] files, String[] names, int n, String model, String cube) {
+        try {
+            ClassFile mcf = null;
+            for (int i = 0; i < n; i++) {
+                if (model.equals(names[i])) {
+                    mcf = files[i];
+                    break;
+                }
+            }
+            if (mcf == null) {
+                return null;
+            }
+            MethodInfo full = null;
+            Iterator ms = mcf.getMethods().iterator();
+            while (ms.hasNext()) {
+                MethodInfo mi = (MethodInfo) ms.next();
+                if (!mi.isConstructor() || mi.getCodeAttribute() == null) {
+                    continue;
+                }
+                if ("(FF)V".equals(mi.getDescriptor())) {
+                    return null; // the indev pair shape - not the classic route
+                }
+                if ("(F)V".equals(mi.getDescriptor())) {
+                    full = mi;
+                }
+            }
+            if (full == null) {
+                return null;
+            }
+            ConstPool mcp = mcf.getConstPool();
+            if (countBoxInits(mcp, full.getCodeAttribute(), cube) != 7) {
+                return null;
+            }
+            if (Skin64Surgery.armWidthSites(mcp, full.getCodeAttribute(), cube).size() != 2) {
+                return null;
+            }
+            ArrayList holders = new ArrayList();
+            int total = 0;
+            for (int i = 0; i < n; i++) {
+                if (model.equals(names[i])) {
+                    continue;
+                }
+                int c = 0;
+                Iterator ms2 = files[i].getMethods().iterator();
+                while (ms2.hasNext()) {
+                    MethodInfo mi = (MethodInfo) ms2.next();
+                    if (!mi.isConstructor() && !"<clinit>".equals(mi.getName())) {
+                        continue;
+                    }
+                    CodeAttribute ca = mi.getCodeAttribute();
+                    if (ca != null) {
+                        c += Skin64Surgery.classicSites(ca, files[i].getConstPool(), model).size();
+                    }
+                }
+                if (c > 0) {
+                    holders.add(names[i]);
+                    total += c;
+                }
+            }
+            if (total < 1 || total > 3) {
+                return null;
+            }
+            return (String[]) holders.toArray(new String[0]);
         } catch (Exception e) {
             return null;
         }

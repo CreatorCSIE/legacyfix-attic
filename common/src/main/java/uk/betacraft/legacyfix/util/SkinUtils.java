@@ -16,6 +16,19 @@ public class SkinUtils {
     public static final boolean SERVE_AS_64x32 = Agent.getBooleanSetting("lf.proxy.serveAs64x32", false);
     // set by the skin64 addon once the model/UV surgery is armed for this client
     public static final boolean SKIN64_ACTIVE = Agent.getBooleanSetting("lf.skin64.active", false);
+    // Fallback only: the skin64 surgery brackets the layer render lines with a
+    // real GL_ALPHA_TEST for every era-A jar whose five layer boxes are armed
+    // (lf.skin64.alphaTest), so transparent shell pixels are discarded and
+    // unpainted bands never render black. The bracket enables 3008 (GL_ALPHA_TEST);
+    // the earlier classic-black reading was a byte-code typo (3024 = GL_DITHER),
+    // now fixed and live-verified on c0.30. Where that bracket is NOT armed
+    // (unknown/repak jars that fail the layersPlan pre-check), the pipeline has
+    // no alpha test and a shell sampling an empty 1.8 band would write RGB=0
+    // (black); the per-pixel base-band fill below is the texture-side workaround
+    // for that case. Era C (b1.8+) overlays run a native alpha test.
+    public static final boolean FILL_EMPTY_LAYERS = SKIN64_ACTIVE
+        && !Agent.getBooleanSetting("lf.skin64.modern", false)
+        && !Agent.getBooleanSetting("lf.skin64.alphaTest", false);
     // Player-model arm width (3=slim, 4=steve) fed as a constructor argument by the
     // skin64-armed player model ctor ONLY. The width is absorbed into the model
     // instance at construction; zombie/skeleton/preview models never read this field.
@@ -106,22 +119,6 @@ public class SkinUtils {
         }
 
         try {
-            // Debug: force the source sheet (a colour-coded test skin measures
-            // how the client samples each band). Applied before any processing.
-            String override = Agent.getSetting("lf.proxy.overrideSkin");
-            if (override != null && skinData.skin != null) {
-                java.io.File f = new java.io.File(override);
-                if (f.isFile()) {
-                    javax.imageio.ImageIO.setUseCache(false);
-                    BufferedImage o = javax.imageio.ImageIO.read(f);
-                    if (o != null) {
-                        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-                        javax.imageio.ImageIO.write(o, "png", bos);
-                        skinData.skin = bos.toByteArray();
-                        Logger.info("[skin64] getFixedSkin: source overridden by " + f);
-                    }
-                }
-            }
             if (skinData.skin != null) {
                 updateModelType(skinData);
                 ByteArrayInputStream bis = new ByteArrayInputStream(skinData.skin);
@@ -161,7 +158,10 @@ public class SkinUtils {
                     } else if (ROTATE_BOTTOM_TEXTURES && !modern) {
                         rotateBottomLower(img);
                     }
-                    return lf$serve(img, "skin64");
+                    // fallback only (gated inside): where no alpha-test bracket
+                    // was armed, fill empty layer bands so shells never render black
+                    fillEmptyLayerBands(img.getImage());
+                    return img.getInByteForm();
                 }
 
                 // before 14w03a
@@ -184,36 +184,12 @@ public class SkinUtils {
                     img = img.crop(0, 0, 64, 32);
                 }
 
-                return lf$serve(img, "classic");
+                return img.getInByteForm();
             }
         } catch (Throwable t) {
             Logger.error("getFixedSkin", t);
         }
         return null;
-    }
-
-    /**
-     * Debug terminal for getFixedSkin: only active when lf.skin64.dump is set.
-     * Logs the branch taken and writes the exact bytes the client receives, so
-     * live probes can diff the served sheet against the raw download.
-     */
-    private static byte[] lf$serve(ImageUtils img, String branch) throws java.io.IOException {
-        byte[] out = img.getInByteForm();
-        String dump = Agent.getSetting("lf.skin64.dump");
-        if (dump == null) {
-            return out;
-        }
-        Logger.info("[skin64] getFixedSkin branch=" + branch + " served " + out.length + " bytes");
-        try {
-            java.io.File d = new java.io.File(dump);
-            d.mkdirs();
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(new java.io.File(d, "served_last.png"));
-            fos.write(out);
-            fos.close();
-        } catch (Throwable t) {
-            Logger.error("lf$serve", t);
-        }
-        return out;
     }
 
     /**
@@ -237,6 +213,14 @@ public class SkinUtils {
                 slimDecided = true;
                 proxyDecided = true;
                 Logger.info("[skin64] arm width from profile metadata: " + (skinData.alex ? "slim (3)" : "classic (4)"));
+                return;
+            }
+            // Remote sheets carry no model metadata and must never flip the
+            // width once the local decision is in: lf$slimW is global and the
+            // classic client renders every humanoid at one width (live c0.30:
+            // fetching another player's sheet re-entered this path and rebuilt
+            // the local model as 4px). Metadata above still overrides.
+            if (proxyDecided) {
                 return;
             }
             ImageUtils img = new ImageUtils(new ByteArrayInputStream(skinData.skin));
@@ -317,16 +301,24 @@ public class SkinUtils {
             if ("/char.png".equals(path) || "/mob/char.png".equals(path)) {
                 updateModelType(img);
             }
+            boolean skinSheet = path.equals("/char.png") || path.equals("/mob/char.png")
+                || path.equals("/mob/zombie.png") || path.equals("/mob/pigzombie.png")
+                || path.equals("/mob/skeleton.png");
             if (img.getWidth() != 64 || img.getHeight() != 32) {
+                // natively 64x64 sheets skip the upgrade but still need the
+                // empty-band fill (the jar's char.png path lands here once the
+                // proxy has served an upgraded sheet)
+                if (skinSheet && img.getHeight() == 64) {
+                    fillEmptyLayerBands(img);
+                }
                 return img;
             }
             if (path.startsWith("/armor/")) {
                 return upgrade64(img, false);
             }
-            if (path.equals("/char.png") || path.equals("/mob/char.png")
-                || path.equals("/mob/zombie.png") || path.equals("/mob/pigzombie.png")
-                || path.equals("/mob/skeleton.png")) {
-                return upgrade64(img, true);
+            if (skinSheet) {
+                Logger.info("[skin64] texman upgrade: " + path + " " + img.getWidth() + "x" + img.getHeight() + " -> 64x64");
+                return fillEmptyLayerBands(upgrade64(img, true));
             }
         } catch (Throwable t) {
             Logger.error("upgradeIfNeeded", t);
@@ -386,6 +378,57 @@ public class SkinUtils {
             clearAlphaIfSolid(dst, 48, 48, 64, 64);
         }
         return dst;
+    }
+
+    /** {x1,y1,x2,y2,sx,sy}: 1.8 layer band -> its base band on a 64x64 sheet. */
+    private static final int[][] LAYER_TO_BASE = {
+        {16, 32, 40, 48, 16, 16},   // torso layer   <- torso base
+        {40, 32, 56, 48, 40, 16},   // right arm     <- right arm base
+        {0, 32, 16, 48, 0, 16},     // right leg     <- right leg base
+        {48, 48, 64, 64, 32, 48},   // left arm      <- mirrored left arm base
+        {0, 48, 16, 64, 16, 48},    // left leg      <- mirrored left leg base
+    };
+
+    /**
+     * Copy the base band pixel under every transparent pixel of a 1.8 layer
+     * band (see FILL_EMPTY_LAYERS), so the shell renders the base color where
+     * the overlay is unpainted and its own art where painted. Per-pixel (not
+     * per-band): real skins carry sparse overlay art, and a band-level skip
+     * would leave the unpainted gaps rendering black over the base. Mutates
+     * and returns the sheet; no-op off the fill eras and on anything but a
+     * 64x64 image.
+     */
+    public static BufferedImage fillEmptyLayerBands(BufferedImage img) {
+        if (!FILL_EMPTY_LAYERS || img == null || img.getWidth() < 64 || img.getHeight() < 64) {
+            return img;
+        }
+        for (int c = 0; c < LAYER_TO_BASE.length; c++) {
+            int[] b = LAYER_TO_BASE[c];
+            for (int x = b[0]; x < b[2]; x++) {
+                for (int y = b[1]; y < b[3]; y++) {
+                    if ((img.getRGB(x, y) >> 24 & 0xFF) < 128) {
+                        img.setRGB(x, y, img.getRGB(b[4] + x - b[0], b[5] + y - b[1]));
+                    }
+                }
+            }
+        }
+        return img;
+    }
+
+    /**
+     * texman upload hook (installed on the (BufferedImage)I dynamic loader by
+     * the skin64 addon): downloaded player sheets bypass the path whitelist,
+     * so they get the same empty-band fill at upload time.
+     */
+    public static BufferedImage fixSkinBands(BufferedImage img) {
+        try {
+            if (img != null && img.getWidth() == 64 && img.getHeight() == 64) {
+                fillEmptyLayerBands(img);
+            }
+        } catch (Throwable t) {
+            Logger.error("fixSkinBands", t);
+        }
+        return img;
     }
 
     /** Left leg/arm bottom quads (rows 48-52), rotated like rotateBottomTX does for the upper half. */

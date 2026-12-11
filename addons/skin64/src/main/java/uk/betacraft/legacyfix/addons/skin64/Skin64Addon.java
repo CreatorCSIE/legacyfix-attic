@@ -206,12 +206,14 @@ public class Skin64Addon extends Addon {
         // runtime state - the render patch may only be registered when we know
         // the model surgery will actually add the (FFI)V ctor.
         Float slimSecond = null;
-        int modelAt = -1, renderAt = -1;
+        int modelAt = -1, renderAt = -1, cubeAt = -1;
         for (int i = 0; i < n; i++) {
             if (names[i].equals(model)) {
                 modelAt = i;
             } else if (render != null && names[i].equals(render)) {
                 renderAt = i;
+            } else if (names[i].equals(cube)) {
+                cubeAt = i;
             }
         }
         // slim needs the Era A/B (FF)V/(F)V ctor pair; era C's renderer has no
@@ -228,18 +230,52 @@ public class Skin64Addon extends Addon {
         }
         boolean slimA0 = "A0".equals(era) && modelAt >= 0 && renderAt >= 0 && a0SlimPlan(files[modelAt], cube);
 
+        // Bake-conflict pre-check: layersPlan mirrors modelSurgery's A-route
+        // detection on the raw bytes. When the five real 3D layer boxes will be
+        // armed, the client samples the 1.8 layer bands itself, so the proxy
+        // must NOT bake them onto the base bands (double render). Era C/A0 never
+        // arm the boxes, so the bake stays a user opt-in there.
+        boolean layersArmed = !"C".equals(era) && !"A0".equals(era)
+            && modelAt >= 0 && cubeAt >= 0
+            && Skin64Surgery.layersPlan(files[modelAt], files[cubeAt], model, cube);
+
         // Handover to the proxy: the client will read the full sheet, so drop the
         // downgrade switches before SkinUtils snapshots them. Bottom-face rotation
         // STAYS - the face surgery only moves the left limbs to their own UV band,
         // the client's bottom-quad orientation convention is unchanged, so natively
         // 64x64 sheets still need the pixel rotation (SkinUtils.rotateBottomLower).
-        // overlayOuterBodyToBase STAYS as a user opt-in: SkinUtils.overlayLayers64
-        // bakes the five 1.8 layer bands onto their base bands (the classic model
-        // has no boxes for them beyond the hat). Alex->Steve must NOT run on the
-        // skin64 path: the armed client renders slim natively, and the steve bake
-        // shifts the 3px arm bands (SkinUtils.getFixedSkin SKIN64 branch). The
-        // pre-0.24 head-layer merge stays. Capes need nothing: 64x32 in every era.
+        // overlayOuterBodyToBase stays as a user opt-in only while the model has
+        // no layer boxes beyond the hat; with the boxes armed it is dropped below
+        // (SkinUtils.overlayLayers64 would bake the layer bands onto the base
+        // bands AND the model would render them as shells). Alex->Steve must NOT
+        // run on the skin64 path: the armed client renders slim natively, and the
+        // steve bake shifts the 3px arm bands (SkinUtils.getFixedSkin SKIN64
+        // branch). The pre-0.24 head-layer merge stays. Capes need nothing: 64x32
+        // in every era.
         Agent.removeSetting("lf.proxy.serveAs64x32");
+        // The alpha-tested shells are live-verified across the whole era A range:
+        // indev (in-20100223) and classic c0.30 both discard transparent shell
+        // pixels correctly once the bracket enables the RIGHT constant. The
+        // earlier "classic paints black under an armed test" reading was a
+        // byte-code typo (GL_ALPHA_TEST is 3008/0x0BC0, not 3024/GL_DITHER):
+        // the bracket had been toggling dithering, never the alpha test, so the
+        // shells wrote their RGB=0 transparent cells straight to the colour
+        // buffer. With that fixed, every era-A jar with the five layer boxes
+        // armed (layersArmed implies the structural layersPlan pre-check
+        // passed) runs GL_ALPHA_TEST around the layer lines; the texture-side
+        // empty-band fill is now only a fallback for unknown/unverified jars
+        // where the bracket is not armed (SkinUtils gate + surgery).
+        boolean alphaTest = layersArmed;
+        if (layersArmed) {
+            Agent.removeSetting("lf.proxy.overlayOuterBodyToBase");
+            if (alphaTest) {
+                // the surgery brackets the layer render lines with GL_ALPHA_TEST,
+                // so transparent shell pixels are discarded natively and the
+                // texture-side empty-band fill is not needed (SkinUtils gate).
+                Agent.setSetting("lf.skin64.alphaTest", true);
+            }
+            Logger.info("[skin64] 5 layer boxes armed: overlayOuterBodyToBase dropped (bake would double-render the layer bands).");
+        }
         Agent.setSetting("lf.skin64.active", true);
         if ("C".equals(era)) {
             // b1.8+ reads the true 1.8 sheet: its bottom-quad UVs already follow
@@ -277,7 +313,7 @@ public class Skin64Addon extends Addon {
         if (!"C".equals(era)) {
             pool.addCtTransformer(face, faceSurgery());
             pool.addCtTransformer(model, modelSurgery(face, cube,
-                slimSecond != null ? 1 : (slimHolders != null ? 2 : 0)));
+                slimSecond != null ? 1 : (slimHolders != null ? 2 : 0), alphaTest));
         } else {
             pool.addCtTransformer(model, Skin64Surgery.modelSurgeryC(cube));
         }
@@ -827,8 +863,8 @@ public class Skin64Addon extends Addon {
         return Skin64Surgery.faceSurgery();
     }
 
-    private CtTransformer modelSurgery(final String face, final String cube, final int slim) {
-        return Skin64Surgery.modelSurgery(face, cube, slim);
+    private CtTransformer modelSurgery(final String face, final String cube, final int slim, final boolean alphaTest) {
+        return Skin64Surgery.modelSurgery(face, cube, slim, alphaTest);
     }
 
     private CtTransformer modelSurgeryC(final String cube) {

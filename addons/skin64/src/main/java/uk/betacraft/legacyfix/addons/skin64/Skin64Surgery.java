@@ -158,7 +158,7 @@ class Skin64Surgery {
      * (cube methods, showModel flag, rotation fields, box fields) are
      * discovered from the bytes; a missing anchor skips only the layers.
      */
-    static CtTransformer modelSurgery(final String face, final String cube, final int slim) {
+    static CtTransformer modelSurgery(final String face, final String cube, final int slim, final boolean alphaTest) {
         return new CtTransformer() {
             public void transform(CtClass cc) throws Exception {
                 ClassFile cf = cc.getClassFile();
@@ -500,8 +500,51 @@ class Skin64Surgery {
                     System.arraycopy(renderMi.getCodeAttribute().getCode(), pushPos, push, 0, pushLen);
                     int lineLen = 1 + 3 + pushLen + 3;
                     CodeIterator rci = renderMi.getCodeAttribute().iterator();
-                    rci.insertGap(renderRet, lineLen * 5);
+                    // GL_ALPHA_TEST bracket around the five layer lines (armed
+                    // for every era-A jar with the boxes armed): the classic
+                    // pipeline never enables it, so transparent shell pixels
+                    // would render black (or, with the band fill, copy the
+                    // base). Discarding them gives the true 1.8 look: painted
+                    // overlay floats, unpainted stays invisible. Live-verified
+                    // on indev 0223 and classic c0.30 - the constant must be
+                    // 3008 (0x0BC0); 3024 is GL_DITHER and silently no-ops the
+                    // test (the historic "classic paints black" misdiagnosis).
+                    int gl11 = cp.addClassInfo("org/lwjgl/opengl/GL11");
+                    int en = cp.addMethodrefInfo(gl11, cp.addNameAndTypeInfo("glEnable", "(I)V"));
+                    int dis = cp.addMethodrefInfo(gl11, cp.addNameAndTypeInfo("glDisable", "(I)V"));
+                    int af = cp.addMethodrefInfo(gl11, cp.addNameAndTypeInfo("glAlphaFunc", "(IF)V"));
+                    int f05 = cp.addFloatInfo(0.5f);
+                    boolean shortLdc = f05 < 256;
+                    int pre = alphaTest ? 6 + 3 + (shortLdc ? 2 : 3) + 3 + 10 : 0;
+                    rci.insertGap(renderRet, pre + lineLen * 5 + (alphaTest ? 6 : 0));
                     int q = renderRet;
+                    if (alphaTest) {
+                        rci.writeByte(17, q); rci.write16bit(3008, q + 1);   // sipush GL_ALPHA_TEST
+                        rci.writeByte(184, q + 3); rci.write16bit(en, q + 4); // glEnable
+                        q += 6;
+                        rci.writeByte(17, q); rci.write16bit(516, q + 1);    // sipush GL_GREATER
+                        if (shortLdc) {
+                            rci.writeByte(18, q + 3); rci.writeByte(f05, q + 4);
+                            q += 5;
+                        } else {
+                            rci.writeByte(19, q + 3); rci.write16bit(f05, q + 4);
+                            q += 6;
+                        }
+                        rci.writeByte(184, q); rci.write16bit(af, q + 1);    // glAlphaFunc(GREATER, 0.5f)
+                        q += 3;
+                        // null-guard: instances built by an ctor that skipped
+                        // lf$initLayers would NPE at the shell lines and skip the
+                        // bracket's glDisable, leaking the test over the whole
+                        // frame (blocks/GUI vanish - observed live on c0.30).
+                        rci.writeByte(42, q);                                // aload_0
+                        rci.writeByte(180, q + 1);
+                        rci.write16bit(lfrefs[0], q + 2);                    // getfield lf$bodyLayer
+                        rci.writeByte(199, q + 4);                           // ifnonnull -> lines
+                        rci.write16bit(6, q + 5);
+                        rci.writeByte(167, q + 7);                           // goto -> post (skip lines)
+                        rci.write16bit(3 + lineLen * 5, q + 8);
+                        q += 10;
+                    }
                     for (int t = 0; t < 5; t++) {
                         rci.writeByte(42, q);
                         rci.writeByte(180, q + 1);
@@ -513,6 +556,55 @@ class Skin64Surgery {
                         rci.write16bit(renderMref, q + 5 + pushLen);
                         q += lineLen;
                     }
+                    if (alphaTest) {
+                        rci.writeByte(17, q); rci.write16bit(3008, q + 1);   // sipush GL_ALPHA_TEST
+                        rci.writeByte(184, q + 3); rci.write16bit(dis, q + 4); // glDisable
+                    }
+                    Logger.info("[skin64] alpha bracket installed in " + cc.getName()
+                        + "." + renderMi.getName() + " at " + renderRet
+                        + " (pre=" + pre + ", 5x" + lineLen + ", post=" + (alphaTest ? 6 : 0) + ").");
+                    // c0.30-style face classes divide v at DISPLAY-LIST BAKE time
+                    // (first render), long after the ctor bracket restored vDiv=32 -
+                    // every box would then bake /32 UVs against a 64-tall sheet.
+                    // Bracket the whole render method: 64 at entry (covers the
+                    // first-frame bakes), 32 at exit (other models bake in their
+                    // own methods and must keep /32).
+                    CodeIterator vci = renderMi.getCodeAttribute().iterator();
+                    int ldc64Len = idx64 < 256 ? 2 : 3;
+                    int ldcAfLen = shortLdc ? 2 : 3;
+                    int ldc32Len = idx32 < 256 ? 2 : 3;
+                    int head = ldc64Len + 3;
+                    // tail: glDisable + restore the default alpha func (the game
+                    // never calls glAlphaFunc and relies on GL_GREATER 0 for its
+                    // own 3008-enabled sections) + vDiv restore
+                    int tail = (alphaTest ? 6 + 3 + 1 + 3 : 0) + ldc32Len + 3;
+                    vci.insertGap(0, head);
+                    int v = 0;
+                    if (idx64 < 256) { vci.writeByte(18, v); vci.writeByte(idx64, v + 1); }
+                    else { vci.writeByte(19, v); vci.write16bit(idx64, v + 1); }
+                    v += ldc64Len;
+                    vci.writeByte(179, v); vci.write16bit(fvref, v + 1); // putstatic lf$vDiv=64
+                    // the original last return now sits past the alpha bracket and
+                    // the head gap; plant the disable + 32.0f restore right before it
+                    CodeIterator wci = renderMi.getCodeAttribute().iterator();
+                    int retPos = renderRet + head + pre + lineLen * 5 + (alphaTest ? 6 : 0);
+                    wci.insertGap(retPos, tail);
+                    if (alphaTest) {
+                        wci.writeByte(17, retPos); wci.write16bit(3008, retPos + 1);
+                        wci.writeByte(184, retPos + 3); wci.write16bit(dis, retPos + 4);
+                        wci.writeByte(17, retPos + 6); wci.write16bit(516, retPos + 7); // GL_GREATER
+                        wci.writeByte(11, retPos + 9);                                   // fconst_0
+                        wci.writeByte(184, retPos + 10); wci.write16bit(af, retPos + 11); // glAlphaFunc
+                        v = retPos + 13;
+                    } else {
+                        v = retPos;
+                    }
+                    if (idx32 < 256) { wci.writeByte(18, v); wci.writeByte(idx32, v + 1); }
+                    else { wci.writeByte(19, v); wci.write16bit(idx32, v + 1); }
+                    v += ldc32Len;
+                    wci.writeByte(179, v); wci.write16bit(fvref, v + 1); // putstatic lf$vDiv=32
+                    Logger.info("[skin64] render method vDiv 64/32 bracket installed (head="
+                        + head + ", tail=" + tail + " @ " + retPos + ").");
                     int syncMref = cp.addMethodrefInfo(cp.getThisClassInfo(),
                         cp.addNameAndTypeInfo("lf$syncLayers", "()V"));
                     CodeIterator dci = driverMi.getCodeAttribute().iterator();
@@ -1064,6 +1156,248 @@ class Skin64Surgery {
         return null;
     }
 
+    /**
+     * Premain pre-check for the A-route layer boxes: mirrors the layers
+     * detection inside modelSurgery against the raw jar bytes, so patch() can
+     * drop lf.proxy.overlayOuterBodyToBase before SkinUtils snapshots it -
+     * with the real 3D layer boxes armed, the proxy bake would double-render
+     * the layer bands onto the base bands. Must stay in sync with modelSurgery
+     * (same decisions, same order); any deviation or parse error returns false.
+     */
+    static boolean layersPlan(ClassFile modelCf, ClassFile cubeCf, String model, String cube) {
+        try {
+            ConstPool cp = modelCf.getConstPool();
+            String cubeInt = cube.replace('.', '/');
+            MethodInfo ctor = null;
+            Iterator ms = modelCf.getMethods().iterator();
+            while (ms.hasNext()) {
+                MethodInfo mi = (MethodInfo) ms.next();
+                if (!mi.isConstructor()) {
+                    continue;
+                }
+                CodeAttribute ca = mi.getCodeAttribute();
+                if (ca != null) {
+                    int bc = Skin64Addon.countBoxInits(cp, ca, cube);
+                    if (bc == 7 || bc == 9) {
+                        ctor = mi;
+                        break;
+                    }
+                }
+            }
+            if (ctor == null) {
+                return false;
+            }
+            CodeAttribute ca = ctor.getCodeAttribute();
+            CodeIterator ci = ca.iterator();
+            ArrayList pList = new ArrayList();
+            ArrayList oList = new ArrayList();
+            while (ci.hasNext()) {
+                int p = ci.next();
+                pList.add(new Integer(p));
+                oList.add(new Integer(ci.byteAt(p)));
+            }
+            ArrayList boxes = new ArrayList();
+            ArrayList mirrorFields = new ArrayList();
+            ArrayList boxFields = new ArrayList();
+            int lastReturn = -1;
+            int m = pList.size();
+            for (int k = 0; k < m; k++) {
+                int op = ((Integer) oList.get(k)).intValue();
+                int p = ((Integer) pList.get(k)).intValue();
+                if (op == 177) {
+                    lastReturn = p;
+                }
+                if (op == 187 && k + 4 < m && cube.equals(cp.getClassInfo(ci.u16bitAt(p + 1)).replace('/', '.'))
+                    && ((Integer) oList.get(k + 1)).intValue() == 89
+                    && isIntLoad(((Integer) oList.get(k + 2)).intValue())
+                    && isIntLoad(((Integer) oList.get(k + 3)).intValue())
+                    && ((Integer) oList.get(k + 4)).intValue() == 183) {
+                    int ip = ((Integer) pList.get(k + 4)).intValue();
+                    int mr = ci.u16bitAt(ip + 1);
+                    if (cp.getTag(mr) == ConstPool.CONST_Methodref
+                        && cube.equals(cp.getMethodrefClassName(mr))
+                        && "<init>".equals(cp.getMethodrefName(mr))
+                        && "(II)V".equals(cp.getMethodrefType(mr))) {
+                        int uPos = ((Integer) pList.get(k + 2)).intValue();
+                        int vPos = ((Integer) pList.get(k + 3)).intValue();
+                        boxes.add(new int[]{uPos,
+                            intLoadValue(ci, ((Integer) oList.get(k + 2)).intValue(), uPos),
+                            vPos,
+                            intLoadValue(ci, ((Integer) oList.get(k + 3)).intValue(), vPos), -1});
+                        mirrorFields.add(null);
+                        String bf = null;
+                        if (k + 5 < m && ((Integer) oList.get(k + 5)).intValue() == 181) {
+                            int fr2 = ci.u16bitAt(((Integer) pList.get(k + 5)).intValue() + 1);
+                            if (cp.getTag(fr2) == ConstPool.CONST_Fieldref
+                                && ("L" + cubeInt + ";").equals(cp.getFieldrefType(fr2))
+                                && model.equals(cp.getFieldrefClassName(fr2).replace('/', '.'))) {
+                                bf = cp.getFieldrefName(fr2);
+                            }
+                        }
+                        boxFields.add(bf);
+                    }
+                }
+                if (op == 4 && k + 1 < m && ((Integer) oList.get(k + 1)).intValue() == 181
+                    && !boxes.isEmpty()) {
+                    int pp = ((Integer) pList.get(k + 1)).intValue();
+                    int fr = ci.u16bitAt(pp + 1);
+                    if (cp.getTag(fr) == ConstPool.CONST_Fieldref
+                        && cube.equals(cp.getFieldrefClassName(fr))
+                        && "Z".equals(cp.getFieldrefType(fr))) {
+                        int[] b = (int[]) boxes.get(boxes.size() - 1);
+                        if (b[4] < 0) {
+                            b[4] = p;
+                            mirrorFields.set(boxes.size() - 1, cp.getFieldrefName(fr));
+                        }
+                    }
+                }
+            }
+            if ((boxes.size() != 7 && boxes.size() != 9) || lastReturn < 0) {
+                return false;
+            }
+            int arm = -1, leg = -1, mirrors = 0;
+            String mirrorName = null;
+            for (int b = 0; b < boxes.size(); b++) {
+                int[] box = (int[]) boxes.get(b);
+                if (box[4] < 0) {
+                    continue;
+                }
+                mirrors++;
+                String fn = (String) mirrorFields.get(b);
+                if (mirrorName == null) {
+                    mirrorName = fn;
+                } else if (!mirrorName.equals(fn)) {
+                    mirrorName = null;
+                    break;
+                }
+                if (box[1] == 40 && box[3] == 16) {
+                    arm = b;
+                } else if (box[1] == 0 && box[3] == 16) {
+                    leg = b;
+                }
+            }
+            if (mirrors != 2 || arm < 0 || leg < 0 || mirrorName == null) {
+                return false;
+            }
+            int[] ab = (int[]) boxes.get(arm);
+            int[] lb = (int[]) boxes.get(leg);
+            if (ci.byteAt(ab[0]) != 16 || ci.byteAt(ab[2]) != 16 || ci.byteAt(lb[2]) != 16
+                || (ci.byteAt(lb[0]) != 16 && ci.byteAt(lb[0]) != 3)) {
+                return false;
+            }
+            String bodyF = null, armRF = null, armLF = null, legRF = null, legLF = null;
+            for (int b = 0; b < boxes.size(); b++) {
+                int[] box = (int[]) boxes.get(b);
+                String fn = (String) boxFields.get(b);
+                if (fn == null) {
+                    continue;
+                }
+                if (box[1] == 16 && box[3] == 16) {
+                    bodyF = fn;
+                } else if (box[1] == 40 && box[3] == 16) {
+                    if (box[4] >= 0) armLF = fn; else armRF = fn;
+                } else if (box[1] == 0 && box[3] == 16) {
+                    if (box[4] >= 0) legLF = fn; else legRF = fn;
+                }
+            }
+            if (bodyF == null || armRF == null || armLF == null || legRF == null || legLF == null) {
+                return false;
+            }
+            String addBox = cubeMethodName(cubeCf, "(FFFIIIF)V");
+            String setPivot = cubeMethodName(cubeCf, "(FFF)V");
+            String showModel = showModelName(cubeCf);
+            if (addBox == null || setPivot == null || showModel == null) {
+                return false;
+            }
+            boolean haveRender = false, haveDriver = false;
+            int renderRet = -1, driverRet = -1;
+            ArrayList rotNames = new ArrayList();
+            Iterator ms2 = modelCf.getMethods().iterator();
+            while (ms2.hasNext()) {
+                MethodInfo mi = (MethodInfo) ms2.next();
+                if (!"(FFFFFF)V".equals(mi.getDescriptor()) || mi.getCodeAttribute() == null) {
+                    continue;
+                }
+                CodeAttribute ca2 = mi.getCodeAttribute();
+                CodeIterator ci2 = ca2.iterator();
+                byte[] code = ca2.getCode();
+                ArrayList pL = new ArrayList();
+                ArrayList oL = new ArrayList();
+                while (ci2.hasNext()) {
+                    int p = ci2.next();
+                    pL.add(new Integer(p));
+                    oL.add(new Integer(code[p] & 0xFF));
+                }
+                int triples = 0, lastRet = -1;
+                java.util.HashSet rotSet = new java.util.HashSet();
+                int mm = pL.size();
+                for (int k = 0; k < mm; k++) {
+                    int op = ((Integer) oL.get(k)).intValue();
+                    int p = ((Integer) pL.get(k)).intValue();
+                    if (op == 177) {
+                        lastRet = p;
+                    } else if (op == 182 && k >= 2) {
+                        int idx = ci2.u16bitAt(p + 1);
+                        if (cp.getTag(idx) == ConstPool.CONST_Methodref
+                            && cube.equals(cp.getMethodrefClassName(idx).replace('/', '.'))
+                            && "(F)V".equals(cp.getMethodrefType(idx))) {
+                            int pop = ((Integer) oL.get(k - 1)).intValue();
+                            int gop = ((Integer) oL.get(k - 2)).intValue();
+                            if (gop == 180 && isFloatLoad(pop)) {
+                                int gp = ((Integer) pL.get(k - 2)).intValue();
+                                int fr = ci2.u16bitAt(gp + 1);
+                                if (cp.getTag(fr) == ConstPool.CONST_Fieldref
+                                    && model.equals(cp.getFieldrefClassName(fr).replace('/', '.'))
+                                    && ("L" + cubeInt + ";").equals(cp.getFieldrefType(fr))) {
+                                    triples++;
+                                }
+                            }
+                        }
+                    } else if (op == 181) {
+                        int idx = ci2.u16bitAt(p + 1);
+                        if (cp.getTag(idx) == ConstPool.CONST_Fieldref
+                            && cube.equals(cp.getFieldrefClassName(idx).replace('/', '.'))
+                            && "F".equals(cp.getFieldrefType(idx))) {
+                            rotSet.add(cp.getFieldrefName(idx));
+                        }
+                    }
+                }
+                if (triples >= 6 && !haveRender) {
+                    haveRender = true;
+                    renderRet = lastRet;
+                } else if (rotSet.size() >= 2 && !haveDriver) {
+                    haveDriver = true;
+                    driverRet = lastRet;
+                    rotNames.addAll(rotSet);
+                }
+            }
+            if (!haveRender || !haveDriver || renderRet < 0 || driverRet < 0 || rotNames.size() > 4) {
+                return false;
+            }
+            Iterator fis = cubeCf.getFields().iterator();
+            while (fis.hasNext()) {
+                FieldInfo fi = (FieldInfo) fis.next();
+                if ((fi.getName().equals(showModel) || rotNames.contains(fi.getName()))
+                    && (fi.getAccessFlags() & AccessFlag.PUBLIC) == 0) {
+                    return false;
+                }
+            }
+            Iterator fms = cubeCf.getMethods().iterator();
+            while (fms.hasNext()) {
+                MethodInfo cmi = (MethodInfo) fms.next();
+                String d = cmi.getDescriptor();
+                boolean touch = (cmi.isConstructor() && "(II)V".equals(d))
+                    || addBox.equals(cmi.getName()) || setPivot.equals(cmi.getName());
+                if (touch && (cmi.getAccessFlags() & AccessFlag.PUBLIC) == 0) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     /** fconst/ldc/ldc_w or any fload - instructions that push a float. */
     private static boolean isFloatLoad(int op) {
         return (op >= 11 && op <= 13) || op == 23 || (op >= 34 && op <= 37) || op == 18 || op == 19;
@@ -1276,6 +1610,42 @@ class Skin64Surgery {
                     }
                 }
                 Logger.info("[skin64] texman: " + hooked + " decode site(s) -> SkinUtils.upgradeIfNeeded.");
+                // Dynamic upload path: the classic (BufferedImage)I loader takes
+                // an already-decoded player sheet (NetworkPlayer/Player
+                // newTexture) that bypasses the path whitelist entirely. Hook
+                // its entry: slot-load the image, replace it with the band-
+                // fixed one. Only install on an unambiguous single match.
+                int fmref = cp.addMethodrefInfo(
+                    cp.addClassInfo("uk/betacraft/legacyfix/util/SkinUtils"),
+                    cp.addNameAndTypeInfo("fixSkinBands",
+                        "(Ljava/awt/image/BufferedImage;)Ljava/awt/image/BufferedImage;"));
+                MethodInfo upload = null;
+                int uploadN = 0;
+                ms = cf.getMethods().iterator();
+                while (ms.hasNext()) {
+                    MethodInfo mi = (MethodInfo) ms.next();
+                    if ("(Ljava/awt/image/BufferedImage;)I".equals(mi.getDescriptor())
+                        && mi.getCodeAttribute() != null) {
+                        upload = mi;
+                        uploadN++;
+                    }
+                }
+                if (uploadN == 1) {
+                    CodeAttribute ca = upload.getCodeAttribute();
+                    int slot = (upload.getAccessFlags() & AccessFlag.STATIC) != 0 ? 0 : 1;
+                    CodeIterator ci = ca.iterator();
+                    ci.insertGap(0, 6);
+                    ci.writeByte(42 + slot, 0);   // aload_<slot>
+                    ci.writeByte(184, 1);         // invokestatic fixSkinBands
+                    ci.write16bit(fmref, 2);
+                    ci.writeByte(75 + slot, 5);   // astore_<slot>
+                    ca.setMaxStack(ca.getMaxStack() + 1);
+                    Logger.info("[skin64] texman: upload site " + upload.getName()
+                        + " -> SkinUtils.fixSkinBands.");
+                } else if (uploadN > 1) {
+                    Logger.info("[skin64] texman: " + uploadN
+                        + " (BufferedImage)I methods, upload hook skipped (sheets rely on the path hook).");
+                }
             }
         };
     }

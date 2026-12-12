@@ -265,7 +265,7 @@ public class Skin64Addon extends Addon {
         // passed) runs GL_ALPHA_TEST around the layer lines; the texture-side
         // empty-band fill is now only a fallback for unknown/unverified jars
         // where the bracket is not armed (SkinUtils gate + surgery).
-        boolean alphaTest = layersArmed;
+        boolean alphaTest = layersArmed && !"false".equals(System.getProperty("lf.skin64.alphaTest"));
         if (layersArmed) {
             Agent.removeSetting("lf.proxy.overlayOuterBodyToBase");
             if (alphaTest) {

@@ -513,12 +513,36 @@ class Skin64Surgery {
                     int en = cp.addMethodrefInfo(gl11, cp.addNameAndTypeInfo("glEnable", "(I)V"));
                     int dis = cp.addMethodrefInfo(gl11, cp.addNameAndTypeInfo("glDisable", "(I)V"));
                     int af = cp.addMethodrefInfo(gl11, cp.addNameAndTypeInfo("glAlphaFunc", "(IF)V"));
+                    // the classic renderer keeps GL_ALPHA_TEST enabled globally
+                    // (clouds, GUI, water rely on it), so an unconditional
+                    // glDisable at the bracket exit would leak over everything
+                    // drawn after the entities. Save the state on entry and
+                    // restore it exactly on exit.
+                    int isEn = cp.addMethodrefInfo(gl11, cp.addNameAndTypeInfo("glIsEnabled", "(I)Z"));
+                    int wasRef = cp.addFieldrefInfo(cp.getThisClassInfo(), "lf$alphaWas", "Z");
+                    // the game sets the alpha func ref ONCE at startup (c0.30:
+                    // GL_GREATER 0.0, indev: GL_GREATER 0.1) and clouds/GUI are
+                    // authored against THAT threshold - semi-transparent texels
+                    // (0 < a < ref) must keep failing. Hardcoding a restore value
+                    // (0.0) made them pass and painted solid white blocks over
+                    // the sky, so the ref is saved/restored exactly as well.
+                    int gf = cp.addMethodrefInfo(gl11, cp.addNameAndTypeInfo("glGetFloat", "(I)F"));
+                    int refRef = cp.addFieldrefInfo(cp.getThisClassInfo(), "lf$alphaRef", "F");
                     int f05 = cp.addFloatInfo(0.5f);
                     boolean shortLdc = f05 < 256;
-                    int pre = alphaTest ? 6 + 3 + (shortLdc ? 2 : 3) + 3 + 10 : 0;
-                    rci.insertGap(renderRet, pre + lineLen * 5 + (alphaTest ? 6 : 0));
+                    // pre: save ref(9) + save enable(9) + enable(6) + alphafunc(3+ldc+3) + guard(10)
+                    int pre = alphaTest ? 9 + 9 + 6 + 3 + (shortLdc ? 2 : 3) + 3 + 10 : 0;
+                    rci.insertGap(renderRet, pre + lineLen * 5 + (alphaTest ? 21 : 0));
                     int q = renderRet;
                     if (alphaTest) {
+                        rci.writeByte(17, q); rci.write16bit(3010, q + 1);    // sipush GL_ALPHA_TEST_REF
+                        rci.writeByte(184, q + 3); rci.write16bit(gf, q + 4); // glGetFloat
+                        rci.writeByte(179, q + 6); rci.write16bit(refRef, q + 7); // putstatic lf$alphaRef
+                        q += 9;
+                        rci.writeByte(17, q); rci.write16bit(3008, q + 1);    // sipush GL_ALPHA_TEST
+                        rci.writeByte(184, q + 3); rci.write16bit(isEn, q + 4); // glIsEnabled
+                        rci.writeByte(179, q + 6); rci.write16bit(wasRef, q + 7); // putstatic lf$alphaWas
+                        q += 9;
                         rci.writeByte(17, q); rci.write16bit(3008, q + 1);   // sipush GL_ALPHA_TEST
                         rci.writeByte(184, q + 3); rci.write16bit(en, q + 4); // glEnable
                         q += 6;
@@ -557,12 +581,20 @@ class Skin64Surgery {
                         q += lineLen;
                     }
                     if (alphaTest) {
-                        rci.writeByte(17, q); rci.write16bit(3008, q + 1);   // sipush GL_ALPHA_TEST
-                        rci.writeByte(184, q + 3); rci.write16bit(dis, q + 4); // glDisable
+                        // restore the saved enable state: was-on -> glEnable,
+                        // was-off -> glDisable (21 bytes)
+                        rci.writeByte(178, q); rci.write16bit(wasRef, q + 1);  // getstatic lf$alphaWas
+                        rci.writeByte(153, q + 3); rci.write16bit(12, q + 4);  // ifeq -> disable block
+                        rci.writeByte(17, q + 6); rci.write16bit(3008, q + 7); // sipush GL_ALPHA_TEST
+                        rci.writeByte(184, q + 9); rci.write16bit(en, q + 10); // glEnable (was on)
+                        rci.writeByte(167, q + 12); rci.write16bit(9, q + 13); // goto end
+                        rci.writeByte(17, q + 15); rci.write16bit(3008, q + 16); // sipush GL_ALPHA_TEST
+                        rci.writeByte(184, q + 18); rci.write16bit(dis, q + 19); // glDisable (was off)
+                        q += 21;
                     }
                     Logger.info("[skin64] alpha bracket installed in " + cc.getName()
                         + "." + renderMi.getName() + " at " + renderRet
-                        + " (pre=" + pre + ", 5x" + lineLen + ", post=" + (alphaTest ? 6 : 0) + ").");
+                        + " (pre=" + pre + ", 5x" + lineLen + ", post=" + (alphaTest ? 21 : 0) + ").");
                     // c0.30-style face classes divide v at DISPLAY-LIST BAKE time
                     // (first render), long after the ctor bracket restored vDiv=32 -
                     // every box would then bake /32 UVs against a 64-tall sheet.
@@ -574,10 +606,13 @@ class Skin64Surgery {
                     int ldcAfLen = shortLdc ? 2 : 3;
                     int ldc32Len = idx32 < 256 ? 2 : 3;
                     int head = ldc64Len + 3;
-                    // tail: glDisable + restore the default alpha func (the game
-                    // never calls glAlphaFunc and relies on GL_GREATER 0 for its
-                    // own 3008-enabled sections) + vDiv restore
-                    int tail = (alphaTest ? 6 + 3 + 1 + 3 : 0) + ldc32Len + 3;
+                    // tail: restore the saved alpha func ref (see the pre block:
+                    // the game's startup threshold is authored into clouds/GUI
+                    // alpha) + vDiv restore. The enable state was already
+                    // restored by the conditional block right after the shell
+                    // lines - touching it again here would re-disable a state
+                    // the game itself turned back on.
+                    int tail = (alphaTest ? 3 + 3 + 3 : 0) + ldc32Len + 3;
                     vci.insertGap(0, head);
                     int v = 0;
                     if (idx64 < 256) { vci.writeByte(18, v); vci.writeByte(idx64, v + 1); }
@@ -587,15 +622,13 @@ class Skin64Surgery {
                     // the original last return now sits past the alpha bracket and
                     // the head gap; plant the disable + 32.0f restore right before it
                     CodeIterator wci = renderMi.getCodeAttribute().iterator();
-                    int retPos = renderRet + head + pre + lineLen * 5 + (alphaTest ? 6 : 0);
+                    int retPos = renderRet + head + pre + lineLen * 5 + (alphaTest ? 21 : 0);
                     wci.insertGap(retPos, tail);
                     if (alphaTest) {
-                        wci.writeByte(17, retPos); wci.write16bit(3008, retPos + 1);
-                        wci.writeByte(184, retPos + 3); wci.write16bit(dis, retPos + 4);
-                        wci.writeByte(17, retPos + 6); wci.write16bit(516, retPos + 7); // GL_GREATER
-                        wci.writeByte(11, retPos + 9);                                   // fconst_0
-                        wci.writeByte(184, retPos + 10); wci.write16bit(af, retPos + 11); // glAlphaFunc
-                        v = retPos + 13;
+                        wci.writeByte(17, retPos); wci.write16bit(516, retPos + 1); // GL_GREATER
+                        wci.writeByte(178, retPos + 3); wci.write16bit(refRef, retPos + 4); // getstatic lf$alphaRef
+                        wci.writeByte(184, retPos + 6); wci.write16bit(af, retPos + 7); // glAlphaFunc
+                        v = retPos + 9;
                     } else {
                         v = retPos;
                     }
@@ -621,6 +654,14 @@ class Skin64Surgery {
                     addLayerField(cc, cubeCt, "lf$armLLayer");
                     addLayerField(cc, cubeCt, "lf$legRLayer");
                     addLayerField(cc, cubeCt, "lf$legLLayer");
+                    if (alphaTest) {
+                        // bracket entry state of GL_ALPHA_TEST (see the render
+                        // method surgery): static, single-threaded GL context
+                        cc.addField(CtField.make("public static boolean lf$alphaWas;", cc));
+                        // bracket entry state of the alpha func ref (the game's
+                        // startup threshold differs per era: 0.0 classic/0.1 indev)
+                        cc.addField(CtField.make("public static float lf$alphaRef = 0.1f;", cc));
+                    }
                     cc.addMethod(CtNewMethod.make(initLayersSrc(cube, addBox, setPivot), cc));
                     cc.addMethod(CtNewMethod.make(syncLayersSrc(rotNames, bodyF, armRF, armLF, legRF, legLF), cc));
                     cc.addMethod(CtNewMethod.make(setLayersSrc(showModel), cc));

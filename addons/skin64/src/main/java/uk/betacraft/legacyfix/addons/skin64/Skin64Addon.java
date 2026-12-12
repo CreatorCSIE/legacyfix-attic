@@ -933,7 +933,11 @@ public class Skin64Addon extends Addon {
             if (full == null || deleg == null) {
                 return null;
             }
-            if (countBoxInits(full.getConstPool(), full.getCodeAttribute(), cube) != 7) {
+            // Era A bipeds bake 7 boxes; era B (beta 1.5..1.7.3) prepends
+            // cloak+ears for 9. The arm-width/deleg/ctor-site gates below
+            // keep a non-player 9-box model from passing.
+            if (countBoxInits(full.getConstPool(), full.getCodeAttribute(), cube) != 7
+                && countBoxInits(full.getConstPool(), full.getCodeAttribute(), cube) != 9) {
                 return null;
             }
             if (armWidthSites(full.getConstPool(), full.getCodeAttribute(), cube).size() != 2) {

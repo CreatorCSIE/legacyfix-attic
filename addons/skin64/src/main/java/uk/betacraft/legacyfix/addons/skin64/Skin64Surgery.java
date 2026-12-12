@@ -2332,9 +2332,13 @@ class Skin64Surgery {
         // The (FFI)V ctor is NOT visible to this compile: the model class was
         // already detached from the pool after its own transform. Recover the
         // ctor reflectively at runtime, when the patched model is loaded.
+        // Beta jars carry a top-level "uk" class: javassist's parser resolves the
+        // first segment of uk.betacraft... as that class and the compile dies
+        // ("no such field: uk$betacraft/..."). All SkinUtils member access in
+        // compiled source therefore goes through Class.forName string literals.
         b.append("public static void lf$refresh() { Object ro = lf$render; if (ro == null) return; ")
             .append(cn).append(" r = (").append(cn).append(") ro; ")
-            .append("int w = uk.betacraft.legacyfix.util.SkinUtils.lf$slimW; if (w == lf$lastW) return;")
+            .append("int w; try { w = Class.forName(\"uk.betacraft.legacyfix.util.SkinUtils\").getField(\"lf$slimW\").getInt(null); } catch (Exception ex) { return; } if (w == lf$lastW) return;")
             .append("java.lang.reflect.Constructor mc; java.lang.Object m0; java.lang.Object m1; java.lang.Object m2; ")
             .append("try { mc = Class.forName(\"").append(model)
             .append("\").getConstructor(new Class[]{Float.TYPE, Float.TYPE, Integer.TYPE}); ")
@@ -2362,10 +2366,10 @@ class Skin64Surgery {
 
         CtConstructor[] cs = cc.getConstructors();
         for (int k = 0; k < cs.length; k++) {
-            cs[k].insertAfter("lf$render = this; lf$lastW = uk.betacraft.legacyfix.util.SkinUtils.lf$slimW;");
+            cs[k].insertAfter("lf$render = this; try { lf$lastW = Class.forName(\"uk.betacraft.legacyfix.util.SkinUtils\").getField(\"lf$slimW\").getInt(null); } catch (Exception ex) { }");
         }
         cc.makeClassInitializer().insertAfter(
-            "uk.betacraft.legacyfix.util.SkinUtils.lf$renderClass = " + cn + ".class;");
+            "try { Class.forName(\"uk.betacraft.legacyfix.util.SkinUtils\").getField(\"lf$renderClass\").set(null, " + cn + ".class); } catch (Exception ex) { }");
         Logger.info("[skin64] render " + cn + ": late-metadata model rebuild installed.");
     }
 
@@ -2525,7 +2529,7 @@ class Skin64Surgery {
         }
         String cn = cc.getName();
         StringBuffer b = new StringBuffer();
-        b.append("public static void lf$refresh() { int w = uk.betacraft.legacyfix.util.SkinUtils.lf$slimW; if (w == lf$lastW) return; ");
+        b.append("public static void lf$refresh() { int w; try { w = Class.forName(\"uk.betacraft.legacyfix.util.SkinUtils\").getField(\"lf$slimW\").getInt(null); } catch (Exception ex) { return; } if (w == lf$lastW) return; ");
         if (needHolder) {
             b.append("Object t = lf$holder; if (t == null) return; ");
         }
@@ -2563,11 +2567,11 @@ class Skin64Surgery {
         if (needHolder) {
             CtConstructor[] cs = cc.getConstructors();
             for (int k = 0; k < cs.length; k++) {
-                cs[k].insertAfter("lf$holder = this; lf$lastW = uk.betacraft.legacyfix.util.SkinUtils.lf$slimW;");
+                cs[k].insertAfter("lf$holder = this; try { lf$lastW = Class.forName(\"uk.betacraft.legacyfix.util.SkinUtils\").getField(\"lf$slimW\").getInt(null); } catch (Exception ex) { }");
             }
         }
         cc.makeClassInitializer().insertAfter(
-            "uk.betacraft.legacyfix.util.SkinUtils.lf$renderClass = " + cn + ".class;");
+            "try { Class.forName(\"uk.betacraft.legacyfix.util.SkinUtils\").getField(\"lf$renderClass\").set(null, " + cn + ".class); } catch (Exception ex) { }");
         Logger.info("[skin64] classic refresh installed on " + cn + " (" + fieldSites.size()
             + " field site(s)" + (needHolder ? ", instance-cached" : ", static") + ").");
     }

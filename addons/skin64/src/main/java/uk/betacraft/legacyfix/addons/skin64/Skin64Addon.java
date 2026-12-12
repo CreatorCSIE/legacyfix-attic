@@ -327,6 +327,14 @@ public class Skin64Addon extends Addon {
         }
         if (slimSecond != null) {
             pool.addCtTransformer(render, renderSurgery(model, cube, base, slimSecond.floatValue()));
+            if (layersArmed) {
+                // indev/Alpha first-person arm (0223 .. infdev/Alpha 1.0.x):
+                // RenderPlayer.drawFirstPersonHand renders the rightArm box
+                // directly, bypassing the model render method with the shell
+                // lines; wire the sleeve at that site. Alpha 1.1.x has no
+                // direct tail and the site scan skips it cleanly.
+                pool.addCtTransformer(render, Skin64Surgery.fpHandSurgery(model, cube, face));
+            }
             Logger.info("[skin64] slim route armed: " + model + " gains (FFI)V, 3 ctor sites in " + render + ".");
         } else if (slimHolders != null) {
             StringBuffer hs = new StringBuffer();
@@ -336,10 +344,26 @@ public class Skin64Addon extends Addon {
                 }
                 hs.append(slimHolders[i]);
                 pool.addCtTransformer(slimHolders[i], Skin64Surgery.classicSlimSurgery(model, cube));
+                if (layersArmed) {
+                    // classic first-person arm (c0.30 family): the holder renders
+                    // the leftArm cube directly, bypassing the model render method
+                    // with the shell lines; wire the sleeve at that site. Holder
+                    // classes without the site skip cleanly (indev/Alpha render
+                    // their FP arm through the render role - see fpHandSurgery).
+                    pool.addCtTransformer(slimHolders[i], Skin64Surgery.fpArmSurgery(model, cube, face));
+                }
             }
             Logger.info("[skin64] slim route armed (classic): " + model + " gains (FI)V, ctor sites in " + hs + ".");
         } else {
             Logger.info("[skin64] slim anchors absent, player models stay 4px.");
+            if (layersArmed && render != null && face != null && !face.isEmpty()) {
+                // era B (beta 1.5 .. 1.7.3): no slim anchors, but RenderPlayer.
+                // drawFirstPersonHand ends with the same direct rightArm render(f)
+                // tail - the sleeve bracket applies; beta's armor models hide
+                // their shells through the initLayers grow!=0 gate instead of a
+                // per-frame renderSurgery hook.
+                pool.addCtTransformer(render, Skin64Surgery.fpHandSurgery(model, cube, face));
+            }
         }
     }
 
@@ -877,6 +901,10 @@ public class Skin64Addon extends Addon {
 
     private CtTransformer renderSurgery(final String model, final String cube, final String base, final float secondFloat) {
         return Skin64Surgery.renderSurgery(model, cube, base, secondFloat);
+    }
+
+    private CtTransformer fpArmSurgery(final String model, final String cube, final String face) {
+        return Skin64Surgery.fpArmSurgery(model, cube, face);
     }
 
     // ---- slim route anchors ----

@@ -419,7 +419,7 @@ class Skin64Surgery {
                         }
                     }
                     layers = layers && renderMi != null && driverMi != null
-                        && renderRet >= 0 && driverRet >= 0 && rotNames.size() <= 4;
+                        && renderRet >= 0 && driverRet >= 0 && rotNames.size() <= 6;
                 }
                 if (layers) {
                     // the layer sources are compiled by javassist, which refuses
@@ -662,9 +662,21 @@ class Skin64Surgery {
                         // startup threshold differs per era: 0.0 classic/0.1 indev)
                         cc.addField(CtField.make("public static float lf$alphaRef = 0.1f;", cc));
                     }
-                    cc.addMethod(CtNewMethod.make(initLayersSrc(cube, addBox, setPivot), cc));
+                    cc.addMethod(CtNewMethod.make(initLayersSrc(cube, addBox, setPivot, showModel), cc));
                     cc.addMethod(CtNewMethod.make(syncLayersSrc(rotNames, bodyF, armRF, armLF, legRF, legLF), cc));
                     cc.addMethod(CtNewMethod.make(setLayersSrc(showModel), cc));
+                    // classic first-person arm: Minecraft.run() renders the leftArm
+                    // cube straight through translateTo+glCallList, bypassing the
+                    // render method with the shell lines - the FP arm never showed
+                    // its 1.8 sleeve. lf$fpArm renders just the armL shell; the
+                    // holder-side surgery brackets it with the vDiv 64/32 pair so
+                    // both the shell AND the base armL bake /64 UVs here (the base
+                    // list may compile first at this very site), and the game's
+                    // globally armed GL_ALPHA_TEST discards the transparent cells.
+                    cc.addMethod(CtNewMethod.make(fpArmSrc(cc.getName(), cp.getMethodrefName(renderMref)), cc));
+                    // slim-route mirror: the holder-side fpHandSurgery brackets
+                    // RenderPlayer.drawFirstPersonHand with this armR sleeve call
+                    cc.addMethod(CtNewMethod.make(fpHandSrc(cc.getName(), cp.getMethodrefName(renderMref)), cc));
                     Logger.info("[skin64] model " + cc.getName() + ": 5 layer boxes (" + addBox + "/" + setPivot
                         + "/" + showModel + ", rot " + rotNames.size() + ") + render/sync/setLayers wired.");
                 } else {
@@ -1412,7 +1424,7 @@ class Skin64Surgery {
                     rotNames.addAll(rotSet);
                 }
             }
-            if (!haveRender || !haveDriver || renderRet < 0 || driverRet < 0 || rotNames.size() > 4) {
+            if (!haveRender || !haveDriver || renderRet < 0 || driverRet < 0 || rotNames.size() > 6) {
                 return false;
             }
             Iterator fis = cubeCf.getFields().iterator();
@@ -1463,7 +1475,7 @@ class Skin64Surgery {
      * arm pivot y is a parameter so the slim ctor copy can pass the lowered
      * 2.5 alongside the base arm boxes.
      */
-    private static String initLayersSrc(String cube, String addBox, String setPivot) {
+    private static String initLayersSrc(String cube, String addBox, String setPivot, String showModel) {
         StringBuffer b = new StringBuffer();
         // armY/dx follow the width exactly like the official cct: steve (w=4)
         // keeps dx=-3 / y=2.0, slim (w=3) gets dx=-2 / y=2.5.
@@ -1478,7 +1490,13 @@ class Skin64Surgery {
             "-2.0f, 0.0f, -2.0f", "4", "-2.0f, 12.0f, 0.0f");
         appendLayerBox(b, cube, addBox, setPivot, "lf$legLLayer", 0, 48,
             "-2.0f, 0.0f, -2.0f", "4", "2.0f, 12.0f, 0.0f");
-        b.append("}");
+        // grow != 0 means an armor-model clone (main player/mob models are built
+        // with grow 0.0, armor overlays with 0.5/1.0): the shells are born hidden.
+        // The era A renderSurgery armor hook stays as the per-frame belt; era B
+        // has no slim route and relies on this gate alone.
+        b.append("if (g != 0.0f) { lf$bodyLayer.").append(showModel).append(" = false; ");
+        b.append("lf$armRLayer.").append(showModel).append(" = false; lf$armLLayer.").append(showModel).append(" = false; ");
+        b.append("lf$legRLayer.").append(showModel).append(" = false; lf$legLLayer.").append(showModel).append(" = false; } }");
         return b.toString();
     }
 
@@ -1488,6 +1506,314 @@ class Skin64Surgery {
         b.append(fld).append(".").append(addBox).append("(").append(xyz).append(", ").append(w)
             .append(", 12, 4, gr); ");
         b.append(fld).append(".").append(setPivot).append("(").append(pivot).append("); ");
+    }
+
+    /** First-person sleeve: render only the armL shell (see modelSurgery). The
+     * vDiv=64 write lives in the holder-side bytecode insertion, not here: the
+     * face class may not be transformed yet when this source string compiles. */
+    private static String fpArmSrc(String model, String cubeRender) {
+        return "public static void lf$fpArm(" + model + " m) { if (m.lf$armLLayer == null) return; "
+            + "m.lf$armLLayer." + cubeRender + "(0.0625f); }";
+    }
+
+    /**
+     * Holder-side companion of lf$fpArm for the classic route (c0.30 family):
+     * finds the first-person arm site - Player.getModel() returning the model,
+     * immediately followed by a getfield of a cube-typed field, and the site's
+     * glCallList within the next 40 bytes. Inserts DUP + invokestatic lf$fpArm
+     * after the getModel call (the extra stack slot feeds the shell, the base
+     * arm render proceeds untouched) and ldc 32.0f + putstatic lf$vDiv right
+     * after the site's glCallList (restore the divisor the fpArm bracket set,
+     * so the hat and every other cube keep baking /32). Zero or multiple
+     * matching sites (indev has no first-person arm at all) skip cleanly.
+     */
+    static CtTransformer fpArmSurgery(final String model, final String cube, final String face) {
+        return new CtTransformer() {
+            public void transform(CtClass cc) throws Exception {
+                ClassFile cf = cc.getClassFile();
+                ConstPool cp = cf.getConstPool();
+                String modelInt = model.replace('.', '/');
+                String cubeInt = cube.replace('.', '/');
+                ArrayList sites = new ArrayList(); // {CodeAttribute, invokePos, callListPos, maxStack}
+                int mvHits = 0, cfHits = 0;
+                Iterator ms = cf.getMethods().iterator();
+                while (ms.hasNext()) {
+                    CodeAttribute ca = ((MethodInfo) ms.next()).getCodeAttribute();
+                    if (ca == null) {
+                        continue;
+                    }
+                    byte[] code = ca.getCode();
+                    // instruction-start table for boundary-correct forward scans
+                    CodeIterator ci0 = ca.iterator();
+                    ArrayList starts = new ArrayList();
+                    while (ci0.hasNext()) {
+                        starts.add(new Integer(ci0.next()));
+                    }
+                    CodeIterator ci = ca.iterator();
+                    while (ci.hasNext()) {
+                        int p = ci.next();
+                        if ((code[p] & 0xFF) != 182) { // invokevirtual (unsigned)
+                            continue;
+                        }
+                        int idx = ci.u16bitAt(p + 1);
+                        if (cp.getTag(idx) != ConstPool.CONST_Methodref
+                            || !("()L" + modelInt + ";").equals(cp.getMethodrefType(idx))) {
+                            continue;
+                        }
+                        mvHits++;
+                        // a cube-typed getfield of the model class within the next
+                        // instructions, and the site's glCallList within 40 bytes -
+                        // both walked on the instruction-start table
+                        boolean cubeField = false;
+                        int callPos = -1;
+                        for (int t = 0; t < starts.size(); t++) {
+                            int q = ((Integer) starts.get(t)).intValue();
+                            if (q <= p) {
+                                continue;
+                            }
+                            if (q >= p + 11) {
+                                break;
+                            }
+                            if ((code[q] & 0xFF) == 180) { // getfield
+                                int f = ((code[q + 1] & 0xFF) << 8) | (code[q + 2] & 0xFF);
+                                if (cp.getTag(f) == ConstPool.CONST_Fieldref
+                                    && cp.getFieldrefClassName(f).replace('/', '.').equals(model)
+                                    && ("L" + cubeInt + ";").equals(cp.getFieldrefType(f))) {
+                                    cubeField = true;
+                                    cfHits++;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!cubeField) {
+                            continue;
+                        }
+                        for (int t = 0; t < starts.size(); t++) {
+                            int q = ((Integer) starts.get(t)).intValue();
+                            if (q <= p) {
+                                continue;
+                            }
+                            if (q >= p + 43) {
+                                break;
+                            }
+                            if ((code[q] & 0xFF) == 184) { // invokestatic
+                                int m2 = ((code[q + 1] & 0xFF) << 8) | (code[q + 2] & 0xFF);
+                                if (cp.getTag(m2) == ConstPool.CONST_Methodref
+                                    && "glCallList".equals(cp.getMethodrefName(m2))
+                                    && cp.getMethodrefClassName(m2).replace('/', '.').endsWith("GL11")) {
+                                    callPos = q;
+                                    break;
+                                }
+                            }
+                        }
+                        if (callPos >= 0) {
+                            sites.add(new Object[]{ca, new Integer(p), new Integer(callPos),
+                                new Integer(ca.getMaxStack())});
+                        }
+                    }
+                }
+                if (sites.size() != 1) {
+                    Logger.info("[skin64] fp-arm: " + sites.size() + " candidate site(s) in " + cc.getName()
+                        + (", mvHits=" + mvHits + ", cfHits=" + cfHits + (sites.size() > 1 ? " - not touching." : ".")));
+                    return;
+                }
+                Object[] rec = (Object[]) sites.get(0);
+                CodeAttribute ca = (CodeAttribute) rec[0];
+                int ip = ((Integer) rec[1]).intValue();
+                int gp = ((Integer) rec[2]).intValue();
+                int stackBefore = ((Integer) rec[3]).intValue();
+                int fpRef = cp.addMethodrefInfo(cp.addClassInfo(modelInt),
+                    cp.addNameAndTypeInfo("lf$fpArm", "(L" + modelInt + ";)V"));
+                int vref = cp.addFieldrefInfo(cp.addClassInfo(face.replace('.', '/')), "lf$vDiv", "F");
+                int i32 = cp.addFloatInfo(32.0f);
+                int i64 = cp.addFloatInfo(64.0f);
+                int rlen = i32 < 256 ? 5 : 6;
+                int alen = (i64 < 256 ? 2 : 3) + 3 + 4;
+                CodeIterator ci = ca.iterator();
+                // vDiv=32 restore after the site's glCallList (3-byte instruction),
+                // then the fpArm call after getModel - later offset first so the
+                // earlier insertion is not shifted.
+                ci.insertGap(gp + 3, rlen);
+                int w = gp + 3;
+                if (i32 < 256) {
+                    ci.writeByte(18, w); ci.writeByte(i32, w + 1); w += 2;
+                } else {
+                    ci.writeByte(19, w); ci.write16bit(i32, w + 1); w += 3;
+                }
+                ci.writeByte(179, w); ci.write16bit(vref, w + 1); // putstatic lf$vDiv
+                ci.insertGap(ip + 3, alen);
+                w = ip + 3;
+                if (i64 < 256) {
+                    ci.writeByte(18, w); ci.writeByte(i64, w + 1); w += 2;
+                } else {
+                    ci.writeByte(19, w); ci.write16bit(i64, w + 1); w += 3;
+                }
+                ci.writeByte(179, w); ci.write16bit(vref, w + 1); // putstatic lf$vDiv = 64
+                ci.writeByte(89, w + 3);                          // dup (keeps the model for the base arm getfield)
+                ci.writeByte(184, w + 4);                         // invokestatic lf$fpArm
+                ci.write16bit(fpRef, w + 5);
+                // the dup transiently needs one more stack slot than the site had
+                // (set once from the pre-insertion value: the two insertions both
+                // grow the code, so a += here could double-apply)
+                ca.setMaxStack(stackBefore + 1);
+                Logger.info("[skin64] fp-arm: first-person sleeve wired in " + cc.getName()
+                    + " (site @" + ip + ", vDiv restore @" + gp + ").");
+            }
+        };
+    }
+
+    /** First-person sleeve for the slim route: render only the armR shell with
+     * the caller's scale (the drawFirstPersonHand site's own float). As in
+     * fpArmSrc, the vDiv writes live in the holder-side insertion: the face
+     * class may not be transformed yet when this source string compiles. */
+    private static String fpHandSrc(String model, String cubeRender) {
+        return "public static void lf$fpHand(" + model + " m, float f) { if (m.lf$armRLayer == null) return; "
+            + "m.lf$armRLayer." + cubeRender + "(f); }";
+    }
+
+    /**
+     * Holder-side companion of lf$fpHand for the indev/Alpha route: finds the
+     * drawFirstPersonHand body - exactly aload_0; getfield <this.modelField>;
+     * getfield <model.armR>; <float push>; invokevirtual cube:(F)V; return
+     * (render(1.0f) in indev 0223, render(0.0625f) from infdev 0624 on) - and
+     * brackets it: vDiv=64 at entry (the base arm's display list may bake here
+     * first in a pure-FP session), then the shell call with a copy of the
+     * site's own scale push before the return, and the vDiv=32 restore.
+     * Alpha 1.1+/beta draw the FP arm through setRotationAngles into the
+     * shell-wired model render method instead, so no site matches there and
+     * those classes skip cleanly. Zero or multiple matches also skip.
+     */
+    static CtTransformer fpHandSurgery(final String model, final String cube, final String face) {
+        return new CtTransformer() {
+            public void transform(CtClass cc) throws Exception {
+                ClassFile cf = cc.getClassFile();
+                ConstPool cp = cf.getConstPool();
+                String modelInt = model.replace('.', '/');
+                String cubeInt = cube.replace('.', '/');
+                String self = cc.getName();
+                ArrayList sites = new ArrayList(); // {ca, entry, ret, fieldIdx, pushPos, pushLen}
+                Iterator ms = cf.getMethods().iterator();
+                while (ms.hasNext()) {
+                    CodeAttribute ca = ((MethodInfo) ms.next()).getCodeAttribute();
+                    if (ca == null) {
+                        continue;
+                    }
+                    byte[] code = ca.getCode();
+                    CodeIterator ci0 = ca.iterator();
+                    ArrayList starts = new ArrayList();
+                    while (ci0.hasNext()) {
+                        starts.add(new Integer(ci0.next()));
+                    }
+                    for (int t = 0; t + 5 < starts.size(); t++) {
+                        int p0 = ((Integer) starts.get(t)).intValue();
+                        int p1 = ((Integer) starts.get(t + 1)).intValue();
+                        int p2 = ((Integer) starts.get(t + 2)).intValue();
+                        int p3 = ((Integer) starts.get(t + 3)).intValue();
+                        int p4 = ((Integer) starts.get(t + 4)).intValue();
+                        int p5 = ((Integer) starts.get(t + 5)).intValue();
+                        if ((code[p0] & 0xFF) != 42 || (code[p1] & 0xFF) != 180
+                            || (code[p2] & 0xFF) != 180 || (code[p4] & 0xFF) != 182
+                            || (code[p5] & 0xFF) != 177) {
+                            continue;
+                        }
+                        int f1 = ((code[p1 + 1] & 0xFF) << 8) | (code[p1 + 2] & 0xFF);
+                        if (cp.getTag(f1) != ConstPool.CONST_Fieldref
+                            || !self.equals(cp.getFieldrefClassName(f1).replace('/', '.'))
+                            || !("L" + modelInt + ";").equals(cp.getFieldrefType(f1))) {
+                            continue;
+                        }
+                        int f2 = ((code[p2 + 1] & 0xFF) << 8) | (code[p2 + 2] & 0xFF);
+                        if (cp.getTag(f2) != ConstPool.CONST_Fieldref
+                            || !model.equals(cp.getFieldrefClassName(f2).replace('/', '.'))
+                            || !("L" + cubeInt + ";").equals(cp.getFieldrefType(f2))) {
+                            continue;
+                        }
+                        int op3 = code[p3] & 0xFF;
+                        int pushLen;
+                        if (op3 >= 11 && op3 <= 14) { // fconst_0..fconst_3
+                            pushLen = 1;
+                        } else if (op3 == 18) {
+                            if (cp.getTag(code[p3 + 1] & 0xFF) != ConstPool.CONST_Float) {
+                                continue;
+                            }
+                            pushLen = 2;
+                        } else if (op3 == 19) {
+                            if (cp.getTag(((code[p3 + 1] & 0xFF) << 8) | (code[p3 + 2] & 0xFF))
+                                != ConstPool.CONST_Float) {
+                                continue;
+                            }
+                            pushLen = 3;
+                        } else {
+                            continue;
+                        }
+                        int m2 = ((code[p4 + 1] & 0xFF) << 8) | (code[p4 + 2] & 0xFF);
+                        if (cp.getTag(m2) != ConstPool.CONST_Methodref
+                            || !cube.equals(cp.getMethodrefClassName(m2).replace('/', '.'))
+                            || !"(F)V".equals(cp.getMethodrefType(m2))) {
+                            continue;
+                        }
+                        sites.add(new Object[]{ca, new Integer(p0), new Integer(p5),
+                            new Integer(f1), new Integer(p3), new Integer(pushLen)});
+                    }
+                }
+                if (sites.size() != 1) {
+                    Logger.info("[skin64] fp-hand: " + sites.size() + " candidate site(s) in " + cc.getName()
+                        + (sites.size() > 1 ? " - not touching." : "."));
+                    return;
+                }
+                Object[] rec = (Object[]) sites.get(0);
+                CodeAttribute ca = (CodeAttribute) rec[0];
+                int entry = ((Integer) rec[1]).intValue();
+                int retPos = ((Integer) rec[2]).intValue();
+                int fieldIdx = ((Integer) rec[3]).intValue();
+                int pushPos = ((Integer) rec[4]).intValue();
+                int pushLen = ((Integer) rec[5]).intValue();
+                byte[] code = ca.getCode();
+                byte[] push = new byte[pushLen]; // snapshot: insertGap invalidates the array
+                System.arraycopy(code, pushPos, push, 0, pushLen);
+                int fpRef = cp.addMethodrefInfo(cp.addClassInfo(modelInt),
+                    cp.addNameAndTypeInfo("lf$fpHand", "(L" + modelInt + ";F)V"));
+                int vref = cp.addFieldrefInfo(cp.addClassInfo(face.replace('.', '/')), "lf$vDiv", "F");
+                int i32 = cp.addFloatInfo(32.0f);
+                int i64 = cp.addFloatInfo(64.0f);
+                int headLen = (i64 < 256 ? 2 : 3) + 3;
+                int tailLen = 1 + 3 + pushLen + 3 + (i32 < 256 ? 2 : 3) + 3;
+                CodeIterator ci = ca.iterator();
+                // tail (before the RETURN) first, then the vDiv=64 head at the
+                // entry - later offset first so the earlier insertion is unshifted
+                ci.insertGap(retPos, tailLen);
+                int w = retPos;
+                ci.writeByte(42, w);                                       // aload_0
+                ci.writeByte(180, w + 1); ci.write16bit(fieldIdx, w + 2);  // getfield modelBipedMain (same operand)
+                for (int k = 0; k < pushLen; k++) {
+                    ci.writeByte(push[k] & 0xFF, w + 4 + k);               // the site's own scale push
+                }
+                w += 4 + pushLen;
+                ci.writeByte(184, w); ci.write16bit(fpRef, w + 1);         // invokestatic lf$fpHand
+                w += 3;
+                if (i32 < 256) {
+                    ci.writeByte(18, w); ci.writeByte(i32, w + 1); w += 2;
+                } else {
+                    ci.writeByte(19, w); ci.write16bit(i32, w + 1); w += 3;
+                }
+                ci.writeByte(179, w); ci.write16bit(vref, w + 1);          // putstatic lf$vDiv = 32
+                ci.insertGap(entry, headLen);
+                w = entry;
+                if (i64 < 256) {
+                    ci.writeByte(18, w); ci.writeByte(i64, w + 1); w += 2;
+                } else {
+                    ci.writeByte(19, w); ci.write16bit(i64, w + 1); w += 3;
+                }
+                ci.writeByte(179, w); ci.write16bit(vref, w + 1);          // putstatic lf$vDiv = 64
+                // the inserted sequences transiently stack model+float: the six
+                // instruction form already peaks at 2, but stay defensive
+                if (ca.getMaxStack() < 2) {
+                    ca.setMaxStack(2);
+                }
+                Logger.info("[skin64] fp-hand: first-person sleeve wired in " + cc.getName()
+                    + " (entry @" + entry + ", shell call @" + retPos + ").");
+            }
+        };
     }
 
     /**

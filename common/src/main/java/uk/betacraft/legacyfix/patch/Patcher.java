@@ -40,6 +40,7 @@ public class Patcher implements PatchPool {
         new OneSixSnapMainPatch(),
         new DisplayListsPatch(),
         new IconNoopPatch(),
+        new UnfullscreenPatch(),
         new AutoSavePatch(),
         new BitDepthPatch(),
         new DisableControllersPatch(),

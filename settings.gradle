@@ -7,4 +7,4 @@ file('loaders').eachDir { dir ->
     }
 }
 
-include 'addons:gamemodeswitch', 'addons:quitgame', 'addons:fullscreen', 'addons:skin64'
+include 'addons:gamemodeswitch', 'addons:quitgame', 'addons:fullscreen', 'addons:skin64', 'addons:texturepack'

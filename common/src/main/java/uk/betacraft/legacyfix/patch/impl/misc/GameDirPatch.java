@@ -35,6 +35,17 @@ public class GameDirPatch extends Patch {
 
                 CtConstructor fileConstructor2 = ctClass.getDeclaredConstructor(new CtClass[]{fileClass, Patch.CT_STRING});
                 fileConstructor2.insertBefore("" +
+                    // Indev F7 map renders: the game builds new File(new File(user.home), name).
+                    // Swapping the base here fixes all four symptoms at once: the exists()
+                    // numbering probe, the FileOutputStream target, the "Saving as <toString()>"
+                    // log line, and the constant-name (minecraft_map.png) era builds.
+                    "try {" +
+                    "    if ($1 != null && $2 != null && ($2.startsWith(\"mc_map_\") || $2.equals(\"minecraft_map.png\"))" +
+                    "            && $1.getPath().equals(System.getProperty(\"user.home\", \".\"))) {" +
+                    "        Class patchHelper = Thread.currentThread().getContextClassLoader().loadClass(\"uk.betacraft.legacyfix.patch.impl.misc.GameDirPatch\");" +
+                    "        $1 = (java.io.File) patchHelper.getMethod(\"getScreenshotsBaseDir\", null).invoke(null, null);" +
+                    "    }" +
+                    "} catch (ClassNotFoundException e) {} catch (Throwable t) {}" +
                     "try {" +
                     "    if ($1.path.contains(\"assets\") && $2.equals(\"skins\")) {" +
                     "        Class assetUtils = Thread.currentThread().getContextClassLoader().loadClass(\"uk.betacraft.legacyfix.proxy.assets.AssetUtils\");" +
@@ -45,6 +56,8 @@ public class GameDirPatch extends Patch {
                     "} catch (ClassNotFoundException e) {} catch (Throwable t) { t.printStackTrace(); }"
                 );
 
+                // Narrowed to the indev map-render names: a blanket ".png" match
+                // redirected every unrelated png existence query under user.home.
                 CtMethod existsMethod = ctClass.getDeclaredMethod("exists");
                 existsMethod.insertAfter("" +
                     "if (!($r)$_) {" +
@@ -56,7 +69,8 @@ public class GameDirPatch extends Patch {
                     "                return true;" +
                     "            }" +
                     "        }" +
-                    "        if ($0.path.endsWith(\".png\")) {" +
+                    "        String lfName = $0.getName();" +
+                    "        if (lfName.startsWith(\"mc_map_\") || lfName.equals(\"minecraft_map.png\")) {" +
                     "            Class patchHelper = Thread.currentThread().getContextClassLoader().loadClass(\"uk.betacraft.legacyfix.patch.impl.misc.GameDirPatch\");" +
                     "            java.io.File newFile = (java.io.File) patchHelper.getMethod(\"getIndevMapRenderFromExpectedPath\", new Class[] {java.io.File.class}).invoke(null, new Object[] {$0});" +
                     "            if (newFile != null) {" +
@@ -141,7 +155,7 @@ public class GameDirPatch extends Patch {
             public void transform(CtClass ctClass) throws Exception {
                 CtConstructor fileOutputStreamConstructor = ctClass.getDeclaredConstructor(new CtClass[]{fileClass});
                 fileOutputStreamConstructor.insertBefore(
-                    "if ($1 != null && $1.getName().startsWith(\"mc_map_\")) {" +
+                    "if ($1 != null && ($1.getName().startsWith(\"mc_map_\") || $1.getName().equals(\"minecraft_map.png\"))) {" +
                         "try {" +
                         "    Class patchHelper = Thread.currentThread().getContextClassLoader().loadClass(\"uk.betacraft.legacyfix.patch.impl.misc.GameDirPatch\");" +
                         "    java.io.File newFile = (java.io.File) patchHelper.getMethod(\"getIndevMapRenderFromExpectedPath\", new Class[] {java.io.File.class}).invoke(null, new Object[] {$1});" +
@@ -155,18 +169,38 @@ public class GameDirPatch extends Patch {
         });
     }
 
+    /**
+     * Screenshots dir as a File, created on demand: the FileOutputStream leg needs
+     * an existing parent, and GameArgs.getScreenshotsDir() only computes the path.
+     * Honours the lf.screenshotsDir override key through GameArgs.
+     */
+    @SuppressWarnings("unused")
+    public static File getScreenshotsBaseDir() {
+        File dir = new File(GameArgs.getScreenshotsDir());
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
     @SuppressWarnings("unused")
     public static File getIndevMapRenderFromExpectedPath(File file) {
         String fileName = file.getName();
-        File expectedFile = new File(new File(System.getProperty("user.home", ".")), fileName).getAbsoluteFile();
-
-        if (!fileName.startsWith("mc_map_") ||
-            !fileName.endsWith(".png") ||
-            !expectedFile.getPath().equals(file.getAbsoluteFile().getPath())
+        if ((!fileName.startsWith("mc_map_") && !fileName.equals("minecraft_map.png")) ||
+            !fileName.endsWith(".png")
         ) {
             return null;
         }
 
-        return new File(GameArgs.getScreenshotsDir(), fileName).getAbsoluteFile();
+        // Single-arg construction: the patched File(File,String) ctor would rewrite a
+        // user.home base to the screenshots dir and destroy the "expected" comparison.
+        File expectedFile = new File(
+            System.getProperty("user.home", ".") + File.separator + fileName).getAbsoluteFile();
+        // Only user.home-side paths redirect: a file already in the screenshots dir must
+        // return null, or the exists() fallback leg would recurse into itself.
+        if (file.getAbsoluteFile().getPath().equals(expectedFile.getPath())) {
+            return new File(getScreenshotsBaseDir(), fileName).getAbsoluteFile();
+        }
+        return null;
     }
 }

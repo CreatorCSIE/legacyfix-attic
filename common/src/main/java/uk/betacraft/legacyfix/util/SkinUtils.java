@@ -304,12 +304,25 @@ public class SkinUtils {
             boolean skinSheet = path.equals("/char.png") || path.equals("/mob/char.png")
                 || path.equals("/mob/zombie.png") || path.equals("/mob/pigzombie.png")
                 || path.equals("/mob/skeleton.png");
+            // mob sheets ride the player box layout (and the mirror copies the
+            // re-UV'd left limbs need) but they have no 1.8 overlay art: the
+            // layer-band fill would inflate them with a base-colored shell, and
+            // on the skeleton even the base normalization is wrong - its limb
+            // bands carry legitimate transparent gaps (bones, ribs) that
+            // forceOpaque would paint black.
+            boolean mobSheet = path.equals("/mob/zombie.png") || path.equals("/mob/pigzombie.png")
+                || path.equals("/mob/skeleton.png");
+            boolean skeletonSheet = path.equals("/mob/skeleton.png");
             if (img.getWidth() != 64 || img.getHeight() != 32) {
                 // natively 64x64 sheets skip the upgrade but still need the
                 // empty-band fill (the jar's char.png path lands here once the
                 // proxy has served an upgraded sheet)
                 if (skinSheet && img.getHeight() == 64) {
-                    fillEmptyLayerBands(img);
+                    if (mobSheet) {
+                        markMobSheet(img);
+                    } else {
+                        fillEmptyLayerBands(img);
+                    }
                 }
                 return img;
             }
@@ -318,7 +331,12 @@ public class SkinUtils {
             }
             if (skinSheet) {
                 Logger.info("[skin64] texman upgrade: " + path + " " + img.getWidth() + "x" + img.getHeight() + " -> 64x64");
-                return fillEmptyLayerBands(upgrade64(img, true));
+                BufferedImage out = upgrade64(img, !skeletonSheet);
+                if (mobSheet) {
+                    markMobSheet(out);
+                    return out;
+                }
+                return fillEmptyLayerBands(out);
             }
         } catch (Throwable t) {
             Logger.error("upgradeIfNeeded", t);
@@ -420,9 +438,25 @@ public class SkinUtils {
      * the skin64 addon): downloaded player sheets bypass the path whitelist,
      * so they get the same empty-band fill at upload time.
      */
+    /**
+     * Mob sheets identified at the path-gated decode hook. The upload hook sees
+     * only the BufferedImage, but the same instance flows decode -> cache ->
+     * upload, so the registry lets it skip the player-only band fill. Weak keys:
+     * unloaded textures drop out with the image.
+     */
+    private static final java.util.WeakHashMap<BufferedImage, Boolean> MOB_SHEETS =
+        new java.util.WeakHashMap<BufferedImage, Boolean>();
+
+    private static void markMobSheet(BufferedImage img) {
+        if (img != null) {
+            MOB_SHEETS.put(img, Boolean.TRUE);
+        }
+    }
+
     public static BufferedImage fixSkinBands(BufferedImage img) {
         try {
-            if (img != null && img.getWidth() == 64 && img.getHeight() == 64) {
+            if (img != null && img.getWidth() == 64 && img.getHeight() == 64
+                && !MOB_SHEETS.containsKey(img)) {
                 fillEmptyLayerBands(img);
             }
         } catch (Throwable t) {

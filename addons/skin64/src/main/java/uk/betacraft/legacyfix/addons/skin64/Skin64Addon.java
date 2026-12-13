@@ -314,6 +314,28 @@ public class Skin64Addon extends Addon {
             pool.addCtTransformer(face, faceSurgery());
             pool.addCtTransformer(model, modelSurgery(face, cube,
                 slimSecond != null ? 1 : (slimHolders != null ? 2 : 0), alphaTest));
+            // transitive model descendants that build limb boxes in their own
+            // ctor (beta ModelSkeleton) bake outside the model ctor's vDiv
+            // bracket - register the same bracket for them (no-op otherwise)
+            java.util.HashSet known = new java.util.HashSet();
+            known.add(model);
+            ArrayList subs = new ArrayList();
+            boolean grew = true;
+            while (grew) {
+                grew = false;
+                for (int i = 0; i < n; i++) {
+                    String sn = files[i].getSuperclass();
+                    if (sn != null && known.contains(sn) && !known.contains(names[i])) {
+                        known.add(names[i]);
+                        subs.add(names[i]);
+                        grew = true;
+                    }
+                }
+            }
+            for (int i = 0; i < subs.size(); i++) {
+                pool.addCtTransformer((String) subs.get(i),
+                    Skin64Surgery.subClassSurgery(model, cube, face));
+            }
         } else {
             pool.addCtTransformer(model, Skin64Surgery.modelSurgeryC(cube));
         }

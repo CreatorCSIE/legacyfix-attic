@@ -1817,6 +1817,122 @@ class Skin64Surgery {
     }
 
     /**
+     * vDiv bracket for model subclasses that build their own limb boxes AFTER
+     * super() returns - beta ModelSkeleton replaces all four limbs (2px boxes at
+     * the classic origins, mirror flag kept). Those creations sit outside the
+     * model ctor's 64/32 bracket, so with the ctor-time UV bake they divide v by
+     * 32 against the upgraded 64-tall sheet: the limb bands sample the empty
+     * layer rows (legs invisible, arms scrambled). Bracket each such descendant
+     * ctor: vDiv=64 right after the super invokespecial, vDiv=32 before every
+     * RETURN. Constructors that create no cube boxes stay byte-identical, so
+     * ModelZombie (rotation-only) and unrelated subclasses are untouched.
+     */
+    static CtTransformer subClassSurgery(final String model, final String cube, final String face) {
+        return new CtTransformer() {
+            public void transform(CtClass cc) throws Exception {
+                ClassFile cf = cc.getClassFile();
+                ConstPool cp = cf.getConstPool();
+                String sup = cf.getSuperclass();
+                if (sup == null) {
+                    return;
+                }
+                String superInt = sup.replace('.', '/');
+                String cubeInt = cube.replace('.', '/');
+                int vref = cp.addFieldrefInfo(cp.addClassInfo(face.replace('.', '/')), "lf$vDiv", "F");
+                int i32 = cp.addFloatInfo(32.0f);
+                int i64 = cp.addFloatInfo(64.0f);
+                int headLen = (i64 < 256 ? 2 : 3) + 3;
+                int tailLen = (i32 < 256 ? 2 : 3) + 3;
+                int patched = 0;
+                Iterator ms = cf.getMethods().iterator();
+                while (ms.hasNext()) {
+                    MethodInfo mi = (MethodInfo) ms.next();
+                    if (!"<init>".equals(mi.getName())) {
+                        continue;
+                    }
+                    CodeAttribute ca = mi.getCodeAttribute();
+                    if (ca == null) {
+                        continue;
+                    }
+                    byte[] code = ca.getCode();
+                    CodeIterator ci0 = ca.iterator();
+                    ArrayList starts = new ArrayList();
+                    while (ci0.hasNext()) {
+                        starts.add(new Integer(ci0.next()));
+                    }
+                    int t = 0;
+                    int superPos = -1;
+                    while (t < starts.size()) {
+                        int p = ((Integer) starts.get(t)).intValue();
+                        if ((code[p] & 0xFF) == 183) { // invokespecial
+                            int idx = ((code[p + 1] & 0xFF) << 8) | (code[p + 2] & 0xFF);
+                            if (cp.getTag(idx) == ConstPool.CONST_Methodref
+                                && "<init>".equals(cp.getMethodrefName(idx))
+                                && superInt.equals(cp.getMethodrefClassName(idx))) {
+                                superPos = p;
+                                break;
+                            }
+                        }
+                        t++;
+                    }
+                    if (superPos < 0) {
+                        continue; // this(...) delegate
+                    }
+                    // cube constructions after the super call, plus the RETURNs
+                    // that must restore the divisor
+                    boolean creates = false;
+                    ArrayList rets = new ArrayList();
+                    for (; t < starts.size(); t++) {
+                        int p = ((Integer) starts.get(t)).intValue();
+                        int op = code[p] & 0xFF;
+                        if (op == 177) {
+                            rets.add(new Integer(p));
+                        } else if (op == 183) {
+                            int idx = ((code[p + 1] & 0xFF) << 8) | (code[p + 2] & 0xFF);
+                            if (cp.getTag(idx) == ConstPool.CONST_Methodref
+                                && "<init>".equals(cp.getMethodrefName(idx))
+                                && cubeInt.equals(cp.getMethodrefClassName(idx))) {
+                                creates = true;
+                            }
+                        }
+                    }
+                    if (!creates || rets.size() == 0) {
+                        continue;
+                    }
+                    CodeIterator ci = ca.iterator();
+                    for (int r = rets.size() - 1; r >= 0; r--) {
+                        int rp = ((Integer) rets.get(r)).intValue();
+                        ci.insertGap(rp, tailLen);
+                        int w = rp;
+                        if (i32 < 256) {
+                            ci.writeByte(18, w); ci.writeByte(i32, w + 1); w += 2;
+                        } else {
+                            ci.writeByte(19, w); ci.write16bit(i32, w + 1); w += 3;
+                        }
+                        ci.writeByte(179, w); ci.write16bit(vref, w + 1); // putstatic lf$vDiv = 32
+                    }
+                    ci.insertGap(superPos + 3, headLen);
+                    int w = superPos + 3;
+                    if (i64 < 256) {
+                        ci.writeByte(18, w); ci.writeByte(i64, w + 1); w += 2;
+                    } else {
+                        ci.writeByte(19, w); ci.write16bit(i64, w + 1); w += 3;
+                    }
+                    ci.writeByte(179, w); ci.write16bit(vref, w + 1);     // putstatic lf$vDiv = 64
+                    if (ca.getMaxStack() < 1) {
+                        ca.setMaxStack(1);
+                    }
+                    patched++;
+                }
+                if (patched > 0) {
+                    Logger.info("[skin64] sub-class: " + cc.getName() + " vDiv-bracketed "
+                        + patched + " ctor(s).");
+                }
+            }
+        };
+    }
+
+    /**
      * Swing sync: the rotation-driver method writes the base boxes' rotation
      * fields directly and copies head's into the hat; the layers get the same
      * treatment for every rotation field the driver touches (0629 b/c/d,

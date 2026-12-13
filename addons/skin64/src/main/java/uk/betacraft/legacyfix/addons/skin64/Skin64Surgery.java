@@ -673,7 +673,25 @@ class Skin64Surgery {
                     // both the shell AND the base armL bake /64 UVs here (the base
                     // list may compile first at this very site), and the game's
                     // globally armed GL_ALPHA_TEST discards the transparent cells.
-                    cc.addMethod(CtNewMethod.make(fpArmSrc(cc.getName(), cp.getMethodrefName(renderMref)), cc));
+                    String[] bk = fpBakeNames(cubeCt.getClassFile());
+                    String bakeSrc = bk != null ? fpArmSrc(cc.getName(), cube, bk[0], bk[1], bk[2], bk[3]) : null;
+                    String renderSrc = "public static void lf$fpArm(" + cc.getName() + " m) { if (m.lf$armLLayer == null) return; "
+                        + "m.lf$armLLayer." + cp.getMethodrefName(renderMref) + "(0.0625f); }";
+                    boolean baked = false;
+                    if (bakeSrc != null) {
+                        try {
+                            cc.addMethod(CtNewMethod.make(bakeSrc, cc));
+                            baked = true;
+                        } catch (Throwable t) {
+                            // GL11 not resolvable in this pool: the pivot-offset
+                            // render form is still better than no sleeve at all
+                            Logger.error("skin64: fpArm bake form failed, falling back to render().", t);
+                        }
+                    }
+                    if (!baked) {
+                        cc.addMethod(CtNewMethod.make(renderSrc, cc));
+                    }
+                    Logger.info("[skin64] fp-arm: lf$fpArm " + (baked ? "bake-direct (pivot-free)" : "render-fallback") + ".");
                     // slim-route mirror: the holder-side fpHandSurgery brackets
                     // RenderPlayer.drawFirstPersonHand with this armR sleeve call
                     cc.addMethod(CtNewMethod.make(fpHandSrc(cc.getName(), cp.getMethodrefName(renderMref)), cc));
@@ -1508,12 +1526,90 @@ class Skin64Surgery {
         b.append(fld).append(".").append(setPivot).append("(").append(pivot).append("); ");
     }
 
-    /** First-person sleeve: render only the armL shell (see modelSurgery). The
+    /** First-person sleeve: draw only the armL shell (see modelSurgery). The
      * vDiv=64 write lives in the holder-side bytecode insertion, not here: the
-     * face class may not be transformed yet when this source string compiles. */
-    private static String fpArmSrc(String model, String cubeRender) {
-        return "public static void lf$fpArm(" + model + " m) { if (m.lf$armLLayer == null) return; "
-            + "m.lf$armLLayer." + cubeRender + "(0.0625f); }";
+     * face class may not be transformed yet when this source string compiles.
+     * The classic FP site bakes + glCallLists the base arm cube directly - no
+     * pivot translate, no rotation - so the shell must be drawn the same way;
+     * calling the cube's render() would offset it by the arm pivot (live
+     * c0.25_05: sleeve floated 0.31/0.125 units off the arm). */
+    private static String fpArmSrc(String model, String cube, String bake, String listF,
+            String compiledF, String gl11) {
+        return "public static void lf$fpArm(" + model + " m) { " + cube + " c = m.lf$armLLayer; "
+            + "if (c == null) return; if (!c." + compiledF + ") c." + bake + "(0.0625f); "
+            + gl11 + ".glCallList(c." + listF + "); }";
+    }
+
+    /** FP bake triple: the cube's (F)V translateTo body (the one calling
+     * glGenLists), its public int list field, its public boolean compiled
+     * flag and the GL11 class name. Null when the shape differs. */
+    private static String[] fpBakeNames(ClassFile cubeCf) {
+        try {
+            ConstPool cp = cubeCf.getConstPool();
+            Iterator ms = cubeCf.getMethods().iterator();
+            while (ms.hasNext()) {
+                MethodInfo mi = (MethodInfo) ms.next();
+                if (!"(F)V".equals(mi.getDescriptor()) || mi.getCodeAttribute() == null
+                    || (mi.getAccessFlags() & AccessFlag.PUBLIC) == 0) {
+                    continue;
+                }
+                CodeIterator ci = mi.getCodeAttribute().iterator();
+                int gen = -1;
+                String gl = null;
+                while (ci.hasNext()) {
+                    int p = ci.next();
+                    if ((ci.byteAt(p) & 0xFF) != 184) {
+                        continue;
+                    }
+                    int idx = ci.u16bitAt(p + 1);
+                    if (cp.getTag(idx) == ConstPool.CONST_Methodref
+                        && "glGenLists".equals(cp.getMethodrefName(idx))) {
+                        gen = p;
+                        gl = cp.getMethodrefClassName(idx).replace('/', '.');
+                        break;
+                    }
+                }
+                if (gen < 0) {
+                    continue;
+                }
+                String list = null, compiled = null;
+                while (ci.hasNext()) {
+                    int p = ci.next();
+                    if ((ci.byteAt(p) & 0xFF) != 181) { // putfield
+                        continue;
+                    }
+                    int fr = ci.u16bitAt(p + 1);
+                    if (cp.getTag(fr) != ConstPool.CONST_Fieldref) {
+                        continue;
+                    }
+                    String d = cp.getFieldrefType(fr);
+                    if ("I".equals(d)) {
+                        list = cp.getFieldrefName(fr);
+                    } else if ("Z".equals(d)) {
+                        compiled = cp.getFieldrefName(fr);
+                    }
+                }
+                if (list == null || compiled == null) {
+                    continue;
+                }
+                boolean pub = false, pub2 = false;
+                Iterator fis = cubeCf.getFields().iterator();
+                while (fis.hasNext()) {
+                    FieldInfo fi = (FieldInfo) fis.next();
+                    if (fi.getName().equals(list)) {
+                        pub = (fi.getAccessFlags() & AccessFlag.PUBLIC) != 0;
+                    } else if (fi.getName().equals(compiled)) {
+                        pub2 = (fi.getAccessFlags() & AccessFlag.PUBLIC) != 0;
+                    }
+                }
+                if (pub && pub2) {
+                    return new String[]{mi.getName(), list, compiled, gl};
+                }
+            }
+        } catch (Exception e) {
+            // fall through: the render()-based fallback stays
+        }
+        return null;
     }
 
     /**
@@ -1836,8 +1932,11 @@ class Skin64Surgery {
                 if (sup == null) {
                     return;
                 }
-                String superInt = sup.replace('.', '/');
-                String cubeInt = cube.replace('.', '/');
+                // ConstPool.getMethodrefClassName returns DOT-separated names -
+                // comparing slash forms only ever matched single-letter obf names
+                // (beta); classic package-qualified models silently missed before.
+                String superInt = sup;
+                String cubeInt = cube;
                 int vref = cp.addFieldrefInfo(cp.addClassInfo(face.replace('.', '/')), "lf$vDiv", "F");
                 int i32 = cp.addFloatInfo(32.0f);
                 int i64 = cp.addFloatInfo(64.0f);
@@ -2549,7 +2648,10 @@ class Skin64Surgery {
      * field of this class additionally gain the late-metadata rebuild: static
      * lf$refresh() re-constructs those fields with the current width (the
      * classic model cache / HumanoidMob statics). Instance-snapshot holders are
-     * a known limitation: freshly spawned mobs pick the new width up.
+     * a known limitation: freshly spawned mobs pick the new width up. Sites
+     * with a non-zero constant grow (the humanoid.armor shell clone) are left
+     * on the 4px (F)V ctor: the plate texture is fixed 4px art and the shell
+     * rides 4px mob bodies, so it must never follow the player's slim width.
      */
     static CtTransformer classicSlimSurgery(final String model, final String cube) {
         return new CtTransformer() {
@@ -2580,9 +2682,18 @@ class Skin64Surgery {
                         continue;
                     }
                     CodeIterator ci = ca.iterator();
+                    int here = 0;
                     for (int k = sites.size() - 1; k >= 0; k--) {
                         int[] s = (int[]) sites.get(k);
                         int p = s[0];
+                        if (Float.intBitsToFloat(s[2]) != 0.0f) {
+                            // grow != 0 = the armor shell clone (classic ModelCache
+                            // builds humanoid.armor as new model(1.0F)). The plate
+                            // texture is fixed 4px classic art and the shell rides
+                            // 4px mob bodies - slimming the shell desyncs its arm
+                            // boxes (3px + lower pivot) from the art. Keep (F)V.
+                            continue;
+                        }
                         ci.insertGap(p, 3);
                         ci.writeByte(178, p);      // getstatic SkinUtils.lf$slimW
                         ci.write16bit(sfref, p + 1);
@@ -2593,13 +2704,17 @@ class Skin64Surgery {
                             fieldSites.add(new Object[]{cp.getFieldrefName(fr),
                                 new Boolean(s[1] == 2), new Float(Float.intBitsToFloat(s[2]))});
                         }
+                        here++;
+                    }
+                    if (here == 0) {
+                        continue;
                     }
                     // the width decision must exist BEFORE the first model is built
                     ci.insertGap(0, 3);
                     ci.writeByte(184, 0);          // invokestatic SkinUtils.ensureSlim
                     ci.write16bit(esref, 1);
                     ca.setMaxStack(ca.getMaxStack() + 1);
-                    patched += sites.size();
+                    patched += here;
                 }
                 if (patched == 0) {
                     return;
@@ -2647,7 +2762,7 @@ class Skin64Surgery {
         StringBuffer b = new StringBuffer();
         b.append("public static void lf$refresh() { int w; try { w = Class.forName(\"uk.betacraft.legacyfix.util.SkinUtils\").getField(\"lf$slimW\").getInt(null); } catch (Exception ex) { return; } if (w == lf$lastW) return; ");
         if (needHolder) {
-            b.append("Object t = lf$holder; if (t == null) return; ");
+            b.append("Object t = lf$holder; if (t == null) { System.err.println(\"[skin64] lf$refresh: holder null\"); return; } ");
         }
         b.append("java.lang.reflect.Constructor mc; ");
         for (int i = 0; i < fieldSites.size(); i++) {
@@ -2668,16 +2783,16 @@ class Skin64Surgery {
                 b.append("m").append(i).append(" = mc.newInstance(new Object[]{new Integer(w)}); ");
             }
         }
-        b.append("} catch (Exception e0) { return; }");
+        b.append("} catch (Exception e0) { System.err.println(\"[skin64] lf$refresh ctor failed: \" + e0); return; }");
         for (int i = 0; i < fieldSites.size(); i++) {
             Object[] s = (Object[]) fieldSites.get(i);
             b.append("try { java.lang.reflect.Field f").append(i).append(" = Class.forName(\"").append(cn)
                 .append("\").getDeclaredField(\"").append(s[0])
                 .append("\"); f").append(i).append(".setAccessible(true); f").append(i)
                 .append(".set(").append(((Boolean) s[1]).booleanValue() ? "null" : "t")
-                .append(", m").append(i).append("); } catch (Exception e1) { return; } ");
+                .append(", m").append(i).append("); } catch (Exception e1) { System.err.println(\"[skin64] lf$refresh field set failed: \" + e1); return; } ");
         }
-        b.append("lf$lastW = w; }");
+        b.append("System.err.println(\"[skin64] lf$refresh rebuilt w=\" + w); lf$lastW = w; }");
         cc.addMethod(CtNewMethod.make(b.toString(), cc));
 
         if (needHolder) {

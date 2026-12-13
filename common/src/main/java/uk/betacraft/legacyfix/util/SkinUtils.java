@@ -154,7 +154,7 @@ public class SkinUtils {
                     // model ctor). Re-laying a slim sheet into 4px steve arm
                     // positions would shift the 3px bands the slim boxes sample.
                     if (!tall) {
-                        img = new ImageUtils(upgrade64(img.getImage(), true));
+                        img = new ImageUtils(upgrade64(img.getImage(), true, lf$slimW == 3));
                     } else if (ROTATE_BOTTOM_TEXTURES && !modern) {
                         rotateBottomLower(img);
                     }
@@ -331,7 +331,7 @@ public class SkinUtils {
             }
             if (skinSheet) {
                 Logger.info("[skin64] texman upgrade: " + path + " " + img.getWidth() + "x" + img.getHeight() + " -> 64x64");
-                BufferedImage out = upgrade64(img, !skeletonSheet);
+                BufferedImage out = upgrade64(img, !skeletonSheet, !mobSheet && lf$slimW == 3);
                 if (mobSheet) {
                     markMobSheet(out);
                     return out;
@@ -353,6 +353,17 @@ public class SkinUtils {
      * solid overlay bands); armor sheets only get the mirror copies.
      */
     public static BufferedImage upgrade64(BufferedImage src, boolean normalize) {
+        return upgrade64(src, normalize, false);
+    }
+
+    /**
+     * slimArms: the player sheet of a slim-width client. The re-UV'd left arm
+     * box is 3px wide there, so its mirror band must be copied from the slim
+     * right-arm bands (front 44..47, right 47..51, left 40..44, back 51..54):
+     * a 4px-wide copy would land one column off the 3px box's UV windows.
+     * Legs, mob sheets and armor plates are always the 4px table.
+     */
+    public static BufferedImage upgrade64(BufferedImage src, boolean normalize, boolean slimArms) {
         BufferedImage dst = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
         for (int x = 0; x < 64; x++) {
             for (int y = 0; y < 32; y++) {
@@ -361,13 +372,22 @@ public class SkinUtils {
         }
         // {dx, dy, w, h, sx, sy}: dest left edge, source left edge, read flipped.
         // All sources live in rows 16-32, all dests in rows 48-64: no overlap.
-        int[][] copies = {
+        int[][] legCopies = {
             {20, 48, 4, 4, 4, 16},
             {24, 48, 4, 4, 8, 16},
             {16, 52, 4, 12, 8, 20},
             {20, 52, 4, 12, 4, 20},
             {24, 52, 4, 12, 0, 20},
             {28, 52, 4, 12, 12, 20},
+        };
+        int[][] armCopies = slimArms ? new int[][]{
+            {36, 48, 3, 4, 44, 16},   // top    <- slim top 44..47
+            {39, 48, 3, 4, 47, 16},   // bottom <- slim bottom 47..50
+            {32, 52, 4, 12, 47, 20},  // left   <- slim right 47..51
+            {36, 52, 3, 12, 44, 20},  // front  <- slim front 44..47
+            {39, 52, 4, 12, 40, 20},  // right  <- slim left 40..44
+            {43, 52, 3, 12, 51, 20},  // back   <- slim back 51..54
+        } : new int[][]{
             {36, 48, 4, 4, 44, 16},
             {40, 48, 4, 4, 48, 16},
             {32, 52, 4, 12, 48, 20},
@@ -375,6 +395,9 @@ public class SkinUtils {
             {40, 52, 4, 12, 40, 20},
             {44, 52, 4, 12, 52, 20},
         };
+        int[][] copies = new int[legCopies.length + armCopies.length][];
+        System.arraycopy(legCopies, 0, copies, 0, legCopies.length);
+        System.arraycopy(armCopies, 0, copies, legCopies.length, armCopies.length);
         for (int c = 0; c < copies.length; c++) {
             int dx = copies[c][0], dy = copies[c][1], w = copies[c][2];
             int h = copies[c][3], sx = copies[c][4], sy = copies[c][5];

@@ -37,6 +37,36 @@ public class Agent {
     private static final String JVM_PATCHES_PROP = "lf.agent.jvmPatches";
     private static Instrumentation lwInst;
 
+    /**
+     * Debug aid: -Dlf.dumpClasses=a.b.C,a.b.D (comma separated, exact names)
+     * writes the FINAL transformed bytes of those classes to
+     * -Dlf.dumpDir (default: the game dir) for offline javap/diff.
+     */
+    private static void dumpClassIfRequested(String dotName, byte[] bytes) {
+        try {
+            String filter = System.getProperty("lf.dumpClasses");
+            if (filter == null || filter.isEmpty()) {
+                return;
+            }
+            boolean hit = false;
+            for (String s : filter.split(",")) {
+                if (s.trim().equals(dotName)) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) {
+                return;
+            }
+            java.io.File dir = new java.io.File(System.getProperty("lf.dumpDir", "."));
+            dir.mkdirs();
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(new java.io.File(dir, dotName + ".class"));
+            fos.write(bytes);
+            fos.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static String javaStringLiteral(String s) {
         StringBuilder sb = new StringBuilder("\"");
         for (int i = 0; i < s.length(); i++) {
@@ -216,6 +246,7 @@ public class Agent {
                 }
 
                 currentBuffer = patcher.applyTransformers(dotName, currentBuffer);
+                dumpClassIfRequested(dotName, currentBuffer);
                 return currentBuffer == classfileBuffer ? null : currentBuffer;
             }
         }, true);

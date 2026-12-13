@@ -48,6 +48,35 @@ import java.util.jar.JarFile;
  * &lt;gameDir&gt;/texturepacks/. Opt-in: without the property the addon is
  * fully inert; a jar that already carries TexturePackList (a1.2.2+) also
  * keeps it inert.
+ *
+ * Author reference (jar inventory cross-checked against the code of each
+ * era - only the paths below are ever REQUESTED; everything else in the jar
+ * is dead weight a pack file will never reach):
+ *
+ *   classic (c0.24-c0.30): terrain.png char.png dirt.png rock.png water.png
+ *     clouds.png particles.png rain.png default.png gui/gui.png gui/icons.png
+ *     item/arrows.png armor/plate.png mob/{creeper,pig,sheep,sheep_fur,
+ *     skeleton,spider,zombie}.png
+ *     dead in jar: armor/chain.png grass.png item/sign.png 2char.png
+ *
+ *   indev (in-2010xxxx): classic set + grass.png (far-terrain overlay)
+ *     armor/{cloth,chain,gold,iron,diamond}_{1,2}.png (built dynamically from
+ *     the armor render index) gui/{container,crafting,furnace,inventory,
+ *     items,logo}.png misc/gear.png misc/gearmiddle.png terrain/{sun,moon}.png
+ *     art/kz.png shadow.png (requested as "%%/shadow.png" - the prefix is
+ *     stripped before the stream call, so the pack entry is the bare path)
+ *     mob/spider_eyes.png
+ *     dead in jar: rock.png rain.png item/sign.png 2char.png
+ *
+ *   infdev/alpha (inf-* .. a1.2.0): indev set + rain.png item/sign.png
+ *     item/cart.png mob/saddle.png misc/vignette.png
+ *     dead in jar: rock.png grass.png waterterrain.png fluff.png
+ *     item/door.png 2char.png
+ *
+ * pack.txt/pack.png carry no meaning before a1.2.2 (no picker GUI ever
+ * reads them); they are harmless extras in a pack aimed at our hook.
+ * A pack may ship the union of all eras' paths - every version only
+ * requests the files it knows.
  */
 public class TexturePackAddon extends Addon {
 

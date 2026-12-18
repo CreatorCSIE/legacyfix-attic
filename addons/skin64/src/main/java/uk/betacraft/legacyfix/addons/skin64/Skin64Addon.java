@@ -338,6 +338,32 @@ public class Skin64Addon extends Addon {
             }
         } else {
             pool.addCtTransformer(model, Skin64Surgery.modelSurgeryC(cube));
+            // era C limb-rebuild subclasses (ModelSkeleton): the same shape
+            // scan the era-A/B pass runs, feeding modelSubSurgeryC instead of
+            // the vDiv bracket. getSuperclass may hand back either form in
+            // this fork - compare dots, the era-A lesson.
+            java.util.HashSet known = new java.util.HashSet();
+            known.add(model);
+            ArrayList subs = new ArrayList();
+            boolean grew = true;
+            while (grew) {
+                grew = false;
+                for (int i = 0; i < n; i++) {
+                    String sn = files[i].getSuperclass();
+                    if (sn != null) {
+                        sn = sn.replace('/', '.');
+                        if (known.contains(sn) && !known.contains(names[i])) {
+                            known.add(names[i]);
+                            subs.add(names[i]);
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < subs.size(); i++) {
+                pool.addCtTransformer((String) subs.get(i),
+                    Skin64Surgery.modelSubSurgeryC(cube, base));
+            }
         }
         pool.addCtTransformer(texman, texmanSurgery());
         if (converter != null) {

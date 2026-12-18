@@ -894,10 +894,23 @@ class Skin64Surgery {
      * the class deviates from the verified shape (caller must leave it alone).
      */
     static int[][] eraCSites(ClassFile cf, String cube) {
+        return eraCSites(cf, cube, 9, null);
+    }
+
+    /**
+     * expectedCount = 9 for the ModelRenderer biped itself (cloak/ears first,
+     * 9 boxes) or 4 for a limb-rebuild subclass ctor (skeleton-style: four
+     * arm/leg boxes, two of them mirror at the classic origins). baseName =
+     * the ModelBase role when the scanned class is NOT its direct child (the
+     * cube ctor's receiver is always the base, while cf.getSuperclass() of a
+     * grandchild names the intermediate class); null keeps the old behavior.
+     */
+    static int[][] eraCSites(ClassFile cf, String cube, int expectedCount, String baseName) {
         try {
             ConstPool cp = cf.getConstPool();
             String cubeInt = cube.replace('.', '/');
-            String ctorDesc = "(L" + cf.getSuperclass() + ";II)V";
+            String modelInt = baseName != null ? baseName.replace('.', '/') : cf.getSuperclass();
+            String ctorDesc = "(L" + modelInt + ";II)V";
             Iterator ms = cf.getMethods().iterator();
             while (ms.hasNext()) {
                 MethodInfo mi = (MethodInfo) ms.next();
@@ -963,13 +976,13 @@ class Skin64Surgery {
                         }
                     }
                 }
-                if (sites.size() != 9) {
+                if (sites.size() != expectedCount) {
                     continue;
                 }
                 int[][] out = (int[][]) sites.toArray(new int[0][]);
                 // shape gate: cloak first at (0,0); exactly two mirrors, one on a
                 // (40,16) box and one on a (0,16) box; origins plain loads
-                if (out[0][1] != 0 || out[0][3] != 0) {
+                if (expectedCount == 9 && (out[0][1] != 0 || out[0][3] != 0)) {
                     return null;
                 }
                 int arm = -1, leg = -1, mirrors = 0;
@@ -1159,9 +1172,115 @@ class Skin64Surgery {
         };
     }
 
+    /**
+     * Era C limb-rebuild subclasses (b1.8+ ModelSkeleton: recreates the four
+     * arm/leg boxes in its own ctor, overwriting the surgery done on the
+     * inherited instances - the era-B subClassSurgery bug, ModelRenderer
+     * edition). Same treatment as modelSurgeryC but on the subclass ctor's
+     * four sites: the mirror boxes move to (32,48)/(16,48) with the mirror
+     * flag off, and EVERY box gets textureHeight=64 (the pb(gr,II) ctor
+     * copies the model's field, which the parent surgery never touches -
+     * the subclass boxes would otherwise divide the upgraded sheet by 32).
+     * Classes whose ctor does not match the 4-site two-mirror limb shape
+     * (e.g. the armor stand) stay byte-identical.
+     */
+    static CtTransformer modelSubSurgeryC(final String cube, final String baseName) {
+        return new CtTransformer() {
+            public void transform(CtClass cc) throws Exception {
+                ClassFile cf = cc.getClassFile();
+                ConstPool cp = cf.getConstPool();
+                int[][] sites = eraCSites(cf, cube, 4, baseName);
+                if (sites == null) {
+                    return;
+                }
+                CtClass cubeCt = cc.getClassPool().get(cube);
+                String texH = cubeTexHeight(cubeCt.getClassFile(), cube);
+                if (texH == null) {
+                    Logger.error("skin64: textureHeight field not found in " + cube + ", leaving " + cc.getName() + " alone.");
+                    return;
+                }
+                int cubeX = cp.addClassInfo(cube.replace('.', '/'));
+                int texHRef = cp.addFieldrefInfo(cubeX, texH, "F");
+                int idx64 = cp.addFloatInfo(64.0f);
+                byte[] texBlock;
+                if (idx64 < 256) {
+                    texBlock = new byte[]{42, (byte) 180, 0, 0, 18, (byte) idx64, (byte) 181, 0, 0};
+                } else {
+                    texBlock = new byte[]{42, (byte) 180, 0, 0, 19, (byte) (idx64 >> 8), (byte) idx64, (byte) 181, 0, 0};
+                }
+                int arm = -1, leg = -1;
+                for (int i = 1; i < sites.length; i++) {
+                    if (sites[i][5] >= 0) {
+                        if (sites[i][1] == 40) {
+                            arm = i;
+                        } else {
+                            leg = i;
+                        }
+                    }
+                }
+                MethodInfo ctor = null;
+                Iterator ms = cf.getMethods().iterator();
+                String ctorDesc = "(L" + baseName.replace('.', '/') + ";II)V";
+                while (ms.hasNext()) {
+                    MethodInfo mi = (MethodInfo) ms.next();
+                    if (!mi.isConstructor() || mi.getCodeAttribute() == null) {
+                        continue;
+                    }
+                    if (Skin64Addon.countBoxInitsC(mi.getCodeAttribute(), cp, cube, ctorDesc) == sites.length) {
+                        ctor = mi;
+                        break;
+                    }
+                }
+                if (ctor == null) {
+                    return;
+                }
+                CodeAttribute ca = ctor.getCodeAttribute();
+                CodeIterator ci = ca.iterator();
+                for (int i = sites.length - 1; i >= 0; i--) {
+                    int[] s = sites[i];
+                    int shift = 0;
+                    if (i == arm || i == leg) {
+                        ci.writeByte(3, s[5]);                     // mirror off
+                        ci.writeByte(48, s[2] + 1);                // v 16 -> 48
+                        if (i == arm) {
+                            ci.writeByte(32, s[0] + 1);            // u 40 -> 32 (bipush)
+                        } else if (ci.byteAt(s[0]) == 16) {
+                            ci.writeByte(16, s[0] + 1);            // u 0 -> 16 (bipush)
+                        } else {
+                            ci.insertGap(s[0], 1);                 // iconst_0 -> bipush 16
+                            ci.writeByte(16, s[0]);
+                            ci.writeByte(16, s[0] + 1);
+                            shift = 1;
+                        }
+                    }
+                    int put = s[4] + shift;
+                    int fref = ci.u16bitAt(put + 1);
+                    byte[] blk = texBlock;
+                    if (blk.length == 9) {
+                        blk[2] = (byte) (fref >> 8);
+                        blk[3] = (byte) fref;
+                        blk[7] = (byte) (texHRef >> 8);
+                        blk[8] = (byte) texHRef;
+                    } else {
+                        blk[3] = (byte) (fref >> 8);
+                        blk[4] = (byte) fref;
+                        blk[8] = (byte) (texHRef >> 8);
+                        blk[9] = (byte) texHRef;
+                    }
+                    ci.insertGap(put + 3, blk.length);
+                    for (int j = 0; j < blk.length; j++) {
+                        ci.writeByte(blk[j] & 0xFF, put + 3 + j);
+                    }
+                }
+                ca.setMaxStack(ca.getMaxStack() + 2);
+                Logger.info("[skin64] modelC sub " + cc.getName() + ": limb rebuild -> (32,48)/(16,48), textureHeight="
+                    + texH + " -> 64 on " + sites.length + " boxes.");
+            }
+        };
+    }
+
     /** ldc_w <floatIdx>; putstatic <fref> - 6 bytes, into a 6-byte gap at pos. */
-    private static void writePutstatic(CodeIterator ci, int pos, int floatIdx, int fref) {
-        ci.writeByte(19, pos);
+    private static void writePutstatic(CodeIterator ci, int pos, int floatIdx, int fref) {        ci.writeByte(19, pos);
         ci.write16bit(floatIdx, pos + 1);
         ci.writeByte(179, pos + 3);
         ci.write16bit(fref, pos + 4);

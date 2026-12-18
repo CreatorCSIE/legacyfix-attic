@@ -140,6 +140,24 @@ public class SkinUtils {
                     // bottom-quad UVs already follow the modern convention, so
                     // the classic bottom rotation must not run for them.
                     boolean modern = Agent.getBooleanSetting("lf.skin64.modern", false);
+                    // Era C (b1.8 .. 1.0-rc2) reads true 64x64 sheets but has NO
+                    // slim geometry - the Alex model landed in the real 1.8
+                    // (2014) - the player boxes are always 4px there, and the
+                    // modelC surgery re-UVs the left limbs onto the classic
+                    // 4px bands. Normalize slim sheets: crop natively-tall
+                    // ones to the top half, bake the 3px bands to 4px, and
+                    // let the steve copy table rebuild the lower half. Slim
+                    // knowledge: profile metadata when present, else the pixel
+                    // probe (updateModelType ran at the top of this method).
+                    // NO crop: alexToSteve relays the slim bands to the classic
+                    // 4px positions IN PLACE, and its 64x64 branch covers the
+                    // layer bands in BOTH halves (hat/body/arm shells at rows
+                    // 32-63) - cropping would delete the outer shell art.
+                    boolean slimKnown = skinData.modelKnown ? skinData.alex : lf$slimW == 3;
+                    boolean eraCNormalize = modern && slimKnown;
+                    if (eraCNormalize) {
+                        alexToSteve(img);
+                    }
                     // the classic model has no overlay boxes beyond the hat, so
                     // the 1.8 layer bands are baked onto their base bands first;
                     // rotation then flips the combined bottom slots as one.
@@ -153,8 +171,9 @@ public class SkinUtils {
                     // slim geometry natively (the width rides lf$slimW into the
                     // model ctor). Re-laying a slim sheet into 4px steve arm
                     // positions would shift the 3px bands the slim boxes sample.
+                    // (Era C is the exception - handled by eraCNormalize above.)
                     if (!tall) {
-                        img = new ImageUtils(upgrade64(img.getImage(), true, lf$slimW == 3));
+                        img = new ImageUtils(upgrade64(img.getImage(), true, !eraCNormalize && lf$slimW == 3));
                     } else if (ROTATE_BOTTOM_TEXTURES && !modern) {
                         rotateBottomLower(img);
                     }
@@ -331,7 +350,11 @@ public class SkinUtils {
             }
             if (skinSheet) {
                 Logger.info("[skin64] texman upgrade: " + path + " " + img.getWidth() + "x" + img.getHeight() + " -> 64x64");
-                BufferedImage out = upgrade64(img, !skeletonSheet, !mobSheet && lf$slimW == 3);
+                // era C has no slim geometry: the jar default sheet is steve
+                // and the 4px copy table is the only correct one there.
+                boolean slimArms = !mobSheet && lf$slimW == 3
+                    && !Agent.getBooleanSetting("lf.skin64.modern", false);
+                BufferedImage out = upgrade64(img, !skeletonSheet, slimArms);
                 if (mobSheet) {
                     markMobSheet(out);
                     return out;

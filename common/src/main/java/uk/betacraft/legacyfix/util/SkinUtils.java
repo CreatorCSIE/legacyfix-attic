@@ -154,7 +154,13 @@ public class SkinUtils {
                     // layer bands in BOTH halves (hat/body/arm shells at rows
                     // 32-63) - cropping would delete the outer shell art.
                     boolean slimKnown = skinData.modelKnown ? skinData.alex : lf$slimW == 3;
-                    boolean eraCNormalize = modern && slimKnown;
+                    // When the era C slim route is armed (modelC gained the
+                    // (FFI)V/(FI)V ctor copies and the render grow-0 sites take
+                    // lf$slimW), the client renders 3x3 slim bands natively -
+                    // NO bake, sheets pass through (64x32 sources get the slim
+                    // copy table below).
+                    boolean eraCNormalize = modern && slimKnown
+                        && !Agent.getBooleanSetting("lf.skin64.eraCslim", false);
                     if (eraCNormalize) {
                         alexToSteve(img);
                     }

@@ -1070,7 +1070,480 @@ class Skin64Surgery {
         }
     }
 
+    /**
+     * Era C arm addBox sites (cube.a(FFFIIIF)V, grow fload_1 last): the two
+     * boxes with dy=dz=-2.0f and dims 4/12/4. Returns {widthPos, depthPos}
+     * pairs - era C slim arms narrow BOTH width and depth (real 1.8 slim
+     * sheets carry 3x3 arm bands, and the front-face UV origin moves with
+     * the depth, unlike the era A/B sheets). Legs share the dims but use
+     * dy=0, body/head differ, so exactly the two arms match.
+     */
+    static ArrayList eraCArmSites(ConstPool cp, CodeAttribute ca, String cubeDotted) throws Exception {
+        CodeIterator ci = ca.iterator();
+        ArrayList pList = new ArrayList();
+        ArrayList oList = new ArrayList();
+        while (ci.hasNext()) {
+            int p = ci.next();
+            pList.add(new Integer(p));
+            oList.add(new Integer(ci.byteAt(p)));
+        }
+        ArrayList out = new ArrayList();
+        int m = pList.size();
+        for (int k = 7; k < m; k++) {
+            if (((Integer) oList.get(k)).intValue() != 182) { // invokevirtual
+                continue;
+            }
+            int idx = ci.u16bitAt(((Integer) pList.get(k)).intValue() + 1);
+            if (cp.getTag(idx) != ConstPool.CONST_Methodref
+                || !cubeDotted.equals(cp.getMethodrefClassName(idx))
+                || !"(FFFIIIF)V".equals(cp.getMethodrefType(idx))) {
+                continue;
+            }
+            if (((Integer) oList.get(k - 1)).intValue() != 35) { // fload_1 grow
+                continue;
+            }
+            if (((Integer) oList.get(k - 2)).intValue() != 7) { // iconst_4 depth
+                continue;
+            }
+            if (((Integer) oList.get(k - 3)).intValue() != 16) { // bipush
+                continue;
+            }
+            if (ci.signedByteAt(((Integer) pList.get(k - 3)).intValue() + 1) != 12) { // height 12
+                continue;
+            }
+            if (((Integer) oList.get(k - 4)).intValue() != 7) { // iconst_4 width
+                continue;
+            }
+            float dz = ldcFloat(cp, ci, ((Integer) oList.get(k - 5)).intValue(),
+                ((Integer) pList.get(k - 5)).intValue());
+            float dy = ldcFloat(cp, ci, ((Integer) oList.get(k - 6)).intValue(),
+                ((Integer) pList.get(k - 6)).intValue());
+            float dx = ldcFloat(cp, ci, ((Integer) oList.get(k - 7)).intValue(),
+                ((Integer) pList.get(k - 7)).intValue());
+            if (dy == -2.0f && dz == -2.0f && (dx == -3.0f || dx == -1.0f || dx == -2.0f)) {
+                out.add(new int[]{((Integer) pList.get(k - 4)).intValue(),
+                    ((Integer) pList.get(k - 2)).intValue()});
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Era C slim ctor copies: (FF)V -> (FFI)V with the arm width taken from
+     * slot 3 (depth stays 4 - real 1.8 slim arms are 3x12x4), the rightArm dx
+     * rewritten to 1-w and the shoulder pivot y to 4-0.5w (the era A copy
+     * surgery semantics), and (F)V -> (FI)V delegating with the width in slot 2.
+     * The originals keep iconst_4, so armor models (grow 0.5/1.0) and mob
+     * subclasses (ModelSkeleton calls super(0.0F) through the untouched (F)V)
+     * stay steve. The renderer ctor sites pick the (FI)V copy per-instance.
+     */
+    private static void modelCCtorCopies(ClassFile cf, ConstPool cp, MethodInfo ctor,
+            String cube, String simpleName) throws Exception {
+        MethodInfo nmi = new MethodInfo(cp, "<init>", ctor, null);
+        nmi.setDescriptor("(FFI)V");
+        nmi.setAccessFlags(AccessFlag.PUBLIC);
+        cf.addMethod(nmi);
+        CodeAttribute nca = nmi.getCodeAttribute();
+        CodeIterator nci = nca.iterator();
+        ArrayList wd = eraCArmSites(cp, nca, cube);
+        if (wd.size() != 2) {
+            Logger.error("skin64: modelC " + simpleName + ": arm w/d sites " + wd.size()
+                + " != 2, no slim ctor copies.");
+            cf.getMethods().remove(nmi);
+            return;
+        }
+        for (int t = 0; t < 2; t++) {
+            int[] pr = (int[]) wd.get(t);
+            nci.writeByte(29, pr[0]); // width iconst_4 -> iload_3
+            // depth STAYS 4: real 1.8 slim arms are 3x12x4, not 3x12x3
+        }
+        // the copied ctor carries the layer init call too: the shells must take
+        // their width from the slim slot (iconst_4 sits right before the 182)
+        int ilSite = initLayersSite(cp, nca);
+        if (ilSite > 0) {
+            nci.writeByte(29, ilSite - 1);
+        }
+        // real 1.8 slim semantics (the era A copy surgery, ported): rightArm
+        // dx = 1 - w (flush against the body, steve keeps -3, slim gets -2)
+        int dxp = armRightDxSite(cp, nca, cube);
+        if (dxp >= 0) {
+            int idx1 = findFloat(cp, 1.0f);
+            int op = nca.getCode()[dxp] & 0xFF;
+            int oldLen = op == 18 ? 2 : 3;
+            byte[] ins = new byte[]{19, (byte) (idx1 >> 8), (byte) idx1,
+                29, (byte) 134, (byte) 102}; // ldc_w 1.0f; iload_3; i2f; fsub
+            if (ins.length != oldLen) {
+                nci.insertGap(dxp, ins.length - oldLen);
+            }
+            for (int j = 0; j < ins.length; j++) {
+                nci.writeByte(ins[j] & 0xFF, dxp + j);
+            }
+        } else {
+            Logger.error("skin64: modelC " + simpleName + ": armR dx anchor missing, slim arms keep the steve inner edge.");
+        }
+        // shoulder pivot y = 4 - 0.5w (steve 2.0, slim 2.5 - "shoulders
+        // slightly lower"); b1.8 loads it as fconst_2 + fload_2 (the ctor's
+        // offsetY), the scan returns the 2.0f base position
+        ArrayList rots = armRotYLoads(cp, nca, cube);
+        if (rots.size() == 2) {
+            int idx4 = findFloat(cp, 4.0f);
+            int idx05 = findFloat(cp, 0.5f);
+            byte[] ins = new byte[]{19, (byte) (idx4 >> 8), (byte) idx4,
+                19, (byte) (idx05 >> 8), (byte) idx05,
+                29, (byte) 134, (byte) 106, (byte) 102}; // 4.0f; 0.5f; iload_3; i2f; fmul; fsub
+            CodeIterator rci = nca.iterator();
+            for (int t = rots.size() - 1; t >= 0; t--) {
+                int p = ((Integer) rots.get(t)).intValue();
+                int oldOp = nca.getCode()[p] & 0xFF;
+                int oldLen = oldOp == 13 ? 1 : (oldOp == 18 ? 2 : 3);
+                if (ins.length != oldLen) {
+                    rci.insertGap(p, ins.length - oldLen);
+                }
+                for (int j = 0; j < ins.length; j++) {
+                    rci.writeByte(ins[j] & 0xFF, p + j);
+                }
+            }
+            Logger.info("[skin64] modelC " + simpleName + ": slim armR dx -> 1-w, arm pivot y -> 4-0.5w, depth stays 4.");
+        } else {
+            Logger.error("skin64: modelC " + simpleName + ": arm pivot y sites " + rots.size()
+                + " != 2, slim shoulders stay at the steve height.");
+        }
+        nca.setMaxLocals(4);
+        // (FI)V: aload_0; fload_1; fconst_0; iload_2; invokespecial (FFI)V; RETURN
+        int nref = cp.addMethodrefInfo(cp.getThisClassInfo(),
+            cp.addNameAndTypeInfo("<init>", "(FFI)V"));
+        MethodInfo nmi2 = new MethodInfo(cp, "<init>", "(FI)V");
+        nmi2.setAccessFlags(AccessFlag.PUBLIC);
+        cf.addMethod(nmi2);
+        javassist.bytecode.Bytecode bb = new javassist.bytecode.Bytecode(cp, 3, 3);
+        bb.addOpcode(42);
+        bb.addOpcode(35);
+        bb.addOpcode(11);
+        bb.addOpcode(28);
+        bb.addOpcode(183);
+        bb.add(nref >> 8);
+        bb.add(nref & 0xFF); // add(183, idx) emits a 1-byte operand in this fork - verify dies
+        bb.addOpcode(177);
+        nmi2.setCodeAttribute(bb.toCodeAttribute());
+        Logger.info("[skin64] modelC " + simpleName
+            + ": (FFI)V+(FI)V slim ctors, arm w -> slot 3 (3x12x4 bands).");
+    }
+
+    /**
+     * Era C slim renderer anchor: the RenderPlayer ctor builds the player
+     * model as `new <biped>; dup; fconst_0; invokespecial <init>(F)V` and
+     * aliases it through `getfield mainModel:L<base>; checkcast <biped>
+     * putfield <bipedField>:L<biped>;`. Both shapes present -> the route can
+     * arm (grow!=0 ctor sites stay steve, the alias pair names feed the
+     * refresh). Anything else -> era C keeps steve geometry.
+     */
+    static boolean eraCRendererPlan(ClassFile cf, ClassFile baseCf, String model, String base) {
+        try {
+            ConstPool cp = cf.getConstPool();
+            String baseInt = base.replace('.', '/');
+            String modelInt = model.replace('.', '/');
+            Iterator ms = cf.getMethods().iterator();
+            boolean hasGrow0 = false, hasAlias = false;
+            while (ms.hasNext()) {
+                MethodInfo mi = (MethodInfo) ms.next();
+                CodeAttribute ca = mi.getCodeAttribute();
+                if (ca == null) {
+                    continue;
+                }
+                CodeIterator ci = ca.iterator();
+                ArrayList pList = new ArrayList();
+                ArrayList oList = new ArrayList();
+                while (ci.hasNext()) {
+                    int p = ci.next();
+                    pList.add(new Integer(p));
+                    oList.add(new Integer(ci.byteAt(p)));
+                }
+                int m = pList.size();
+                for (int k = 0; k < m; k++) {
+                    int op = ((Integer) oList.get(k)).intValue();
+                    int p = ((Integer) pList.get(k)).intValue();
+                    if (op == 187 && k + 3 < m && ((Integer) oList.get(k + 1)).intValue() == 89
+                        && ((Integer) oList.get(k + 2)).intValue() == 11
+                        && ((Integer) oList.get(k + 3)).intValue() == 183
+                        && model.equals(cp.getClassInfo(ci.u16bitAt(p + 1)).replace('/', '.'))) {
+                        int mr = ci.u16bitAt(((Integer) pList.get(k + 3)).intValue() + 1);
+                        if (cp.getTag(mr) == ConstPool.CONST_Methodref
+                            && model.equals(cp.getMethodrefClassName(mr))
+                            && "<init>".equals(cp.getMethodrefName(mr))
+                            && "(F)V".equals(cp.getMethodrefType(mr))) {
+                            hasGrow0 = true;
+                        }
+                    }
+                    if (op == 180 && k + 2 < m
+                        && ((Integer) oList.get(k + 1)).intValue() == 192
+                        && ((Integer) oList.get(k + 2)).intValue() == 181) {
+                        int fr = ci.u16bitAt(p + 1);
+                        int ccIdx = ci.u16bitAt(((Integer) pList.get(k + 1)).intValue() + 1);
+                        int pf = ci.u16bitAt(((Integer) pList.get(k + 2)).intValue() + 1);
+                        if (cp.getTag(fr) == ConstPool.CONST_Fieldref
+                            && ("L" + baseInt + ";").equals(cp.getFieldrefType(fr))
+                            && model.equals(cp.getClassInfo(ccIdx).replace('/', '.'))
+                            && cp.getTag(pf) == ConstPool.CONST_Fieldref
+                            && ("L" + modelInt + ";").equals(cp.getFieldrefType(pf))) {
+                            hasAlias = true;
+                        }
+                    }
+                }
+            }
+            return hasGrow0 && hasAlias && baseCf != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Era C slim renderer surgery: every grow-0 `new <biped>(0.0f)` ctor site
+     * gains `getstatic SkinUtils.lf$slimW` and switches to the (FI)V copy, so
+     * the player model takes the decided width at construction; armor models
+     * (grow 0.5/1.0) keep the untouched 4px ctors. lf$refresh rebuilds the
+     * mainModel field AND its biped alias when metadata lands late (same
+     * Class.forName string discipline as the era B installRefresh - the
+     * obfuscated "uk" top-level collision).
+     */
+    static CtTransformer renderCSlimSurgery(final String model, final String base) {
+        return new CtTransformer() {
+            public void transform(CtClass cc) throws Exception {
+                ClassFile cf = cc.getClassFile();
+                ConstPool cp = cf.getConstPool();
+                String baseInt = base.replace('.', '/');
+                String modelInt = model.replace('.', '/');
+                int suRef = cp.addClassInfo("uk/betacraft/legacyfix/util/SkinUtils");
+                int wref = cp.addFieldrefInfo(suRef, "lf$slimW", "I");
+                int fref = cp.addMethodrefInfo(cp.addClassInfo(modelInt),
+                    cp.addNameAndTypeInfo("<init>", "(FI)V"));
+                String mainName = null, bipedName = null;
+                int patched = 0;
+                Iterator ms = cf.getMethods().iterator();
+                while (ms.hasNext()) {
+                    MethodInfo mi = (MethodInfo) ms.next();
+                    CodeAttribute ca = mi.getCodeAttribute();
+                    if (ca == null) {
+                        continue;
+                    }
+                    CodeIterator ci = ca.iterator();
+                    ArrayList pList = new ArrayList();
+                    ArrayList oList = new ArrayList();
+                    while (ci.hasNext()) {
+                        int p = ci.next();
+                        pList.add(new Integer(p));
+                        oList.add(new Integer(ci.byteAt(p)));
+                    }
+                    int m = pList.size();
+                    ArrayList hits = new ArrayList();
+                    for (int k = 0; k < m; k++) {
+                        int op = ((Integer) oList.get(k)).intValue();
+                        int p = ((Integer) pList.get(k)).intValue();
+                        if (op == 187 && k + 3 < m && ((Integer) oList.get(k + 1)).intValue() == 89
+                            && ((Integer) oList.get(k + 2)).intValue() == 11
+                            && ((Integer) oList.get(k + 3)).intValue() == 183
+                            && model.equals(cp.getClassInfo(ci.u16bitAt(p + 1)).replace('/', '.'))) {
+                            int mr = ci.u16bitAt(((Integer) pList.get(k + 3)).intValue() + 1);
+                            if (cp.getTag(mr) == ConstPool.CONST_Methodref
+                                && model.equals(cp.getMethodrefClassName(mr))
+                                && "<init>".equals(cp.getMethodrefName(mr))
+                                && "(F)V".equals(cp.getMethodrefType(mr))) {
+                                hits.add(new Integer(((Integer) pList.get(k + 3)).intValue()));
+                            }
+                        }
+                        if (op == 180 && k + 2 < m && mainName == null
+                            && ((Integer) oList.get(k + 1)).intValue() == 192
+                            && ((Integer) oList.get(k + 2)).intValue() == 181) {
+                            int fr = ci.u16bitAt(p + 1);
+                            int ccIdx = ci.u16bitAt(((Integer) pList.get(k + 1)).intValue() + 1);
+                            int pf = ci.u16bitAt(((Integer) pList.get(k + 2)).intValue() + 1);
+                            if (cp.getTag(fr) == ConstPool.CONST_Fieldref
+                                && ("L" + baseInt + ";").equals(cp.getFieldrefType(fr))
+                                && model.equals(cp.getClassInfo(ccIdx).replace('/', '.'))
+                                && cp.getTag(pf) == ConstPool.CONST_Fieldref
+                                && ("L" + modelInt + ";").equals(cp.getFieldrefType(pf))) {
+                                mainName = cp.getFieldrefName(fr);
+                                bipedName = cp.getFieldrefName(pf);
+                            }
+                        }
+                    }
+                    if (hits.isEmpty()) {
+                        continue;
+                    }
+                    for (int t = hits.size() - 1; t >= 0; t--) {
+                        int p = ((Integer) hits.get(t)).intValue();
+                        ci.insertGap(p, 3);
+                        ci.writeByte(178, p);            // getstatic lf$slimW
+                        ci.write16bit(wref, p + 1);
+                        ci.write16bit(fref, p + 4);      // invokespecial -> (FI)V
+                        patched++;
+                    }
+                    ca.setMaxStack(ca.getMaxStack() + 1);
+                }
+                if (patched == 0 || mainName == null) {
+                    Logger.error("skin64: renderC slim sites vanished in " + cc.getName()
+                        + " (" + patched + " sites, alias " + mainName + "), leaving it alone.");
+                    return;
+                }
+                // late-metadata rebuild: swap mainModel (declared in the
+                // renderer's superclass) AND the local biped alias
+                CtField lw = new CtField(CtClass.intType, "lf$lastW", cc);
+                lw.setModifiers(Modifier.STATIC);
+                cc.addField(lw);
+                CtField rd = new CtField(cc.getClassPool().get("java.lang.Object"), "lf$render", cc);
+                rd.setModifiers(Modifier.STATIC);
+                cc.addField(rd);
+                String cn = cc.getName();
+                StringBuffer b = new StringBuffer();
+                b.append("public static void lf$refresh() { Object ro = lf$render; if (ro == null) return; ")
+                    .append("int w; try { w = Class.forName(\"uk.betacraft.legacyfix.util.SkinUtils\").getField(\"lf$slimW\").getInt(null); } catch (Exception ex) { return; } if (w == lf$lastW) return; ")
+                    .append("Object m0; try { java.lang.reflect.Constructor mc = Class.forName(\"").append(model)
+                    .append("\").getConstructor(new Class[]{Float.TYPE, Integer.TYPE}); ")
+                    .append("m0 = mc.newInstance(new Object[]{new Float(0.0f), new Integer(w)}); } catch (Exception e0) { return; }")
+                    .append("try { java.lang.reflect.Field df = ro.getClass().getSuperclass().getDeclaredField(\"").append(mainName)
+                    .append("\"); df.setAccessible(true); df.set(ro, m0); ")
+                    .append("java.lang.reflect.Field mf = ro.getClass().getDeclaredField(\"").append(bipedName)
+                    .append("\"); mf.setAccessible(true); mf.set(ro, m0); } catch (Exception e1) { return; }")
+                    .append("System.err.println(\"[skin64] renderC refresh rebuilt w=\" + w); lf$lastW = w; }");
+                cc.addMethod(CtNewMethod.make(b.toString(), cc));
+                CtConstructor[] cs = cc.getConstructors();
+                for (int k = 0; k < cs.length; k++) {
+                    cs[k].insertAfter("lf$render = this; try { lf$lastW = Class.forName(\"uk.betacraft.legacyfix.util.SkinUtils\").getField(\"lf$slimW\").getInt(null); } catch (Exception ex) { }");
+                }
+                cc.makeClassInitializer().insertAfter(
+                    "try { Class.forName(\"uk.betacraft.legacyfix.util.SkinUtils\").getField(\"lf$renderClass\").set(null, " + cn + ".class); } catch (Exception ex) { }");
+                Logger.info("[skin64] renderC " + cn + ": " + patched
+                    + " grow-0 model site(s) -> (FI)V, refresh installed (" + mainName + "/" + bipedName + ").");
+            }
+        };
+    }
+
+    /**
+     * Era C layer init: same bands the era A table uses (live-verified against
+     * real 1.8 sheets: body 16,32 / armR 40,32 / legR 0,32 / legL 0,48 /
+     * armL 48,48), but the ModelRenderer ctor takes the owning model as the
+     * first arg and the depth is 4 like the base boxes. grow = base + 0.25,
+     * arm width rides the ctor's slim slot.
+     */
+    private static String initLayersCSrc(String cube, String addBox, String setPivot, String showModel, String texH) {
+        StringBuffer b = new StringBuffer();
+        b.append("public void lf$initLayers(float g, int w) { float gr = g + 0.25f; float ay = 4.0f - 0.5f * w; ");
+        cLayerBox(b, cube, addBox, setPivot, "lf$bodyLayer", 16, 32,
+            "-4.0f, 0.0f, -2.0f", "8", "0.0f, 0.0f, 0.0f", texH);
+        cLayerBox(b, cube, addBox, setPivot, "lf$armRLayer", 40, 32,
+            "1.0f - w, -2.0f, -2.0f", "w", "-5.0f, ay, 0.0f", texH);
+        cLayerBox(b, cube, addBox, setPivot, "lf$armLLayer", 48, 48,
+            "-1.0f, -2.0f, -2.0f", "w", "5.0f, ay, 0.0f", texH);
+        cLayerBox(b, cube, addBox, setPivot, "lf$legRLayer", 0, 32,
+            "-2.0f, 0.0f, -2.0f", "4", "-2.0f, 12.0f, 0.0f", texH);
+        cLayerBox(b, cube, addBox, setPivot, "lf$legLLayer", 0, 48,
+            "-2.0f, 0.0f, -2.0f", "4", "2.0f, 12.0f, 0.0f", texH);
+        // armor-model clones (grow 0.5/1.0) never show the shells
+        b.append("if (g != 0.0f) { lf$bodyLayer.").append(showModel).append(" = false; ");
+        b.append("lf$armRLayer.").append(showModel).append(" = false; lf$armLLayer.").append(showModel).append(" = false; ");
+        b.append("lf$legRLayer.").append(showModel).append(" = false; lf$legLLayer.").append(showModel).append(" = false; } }");
+        return b.toString();
+    }
+
+    private static void cLayerBox(StringBuffer b, String cube, String addBox, String setPivot,
+            String fld, int u, int v, String xyz, String w, String pivot, String texH) {
+        b.append(fld).append(" = new ").append(cube).append("(this, ").append(u).append(", ").append(v).append("); ");
+        // the shell UVs live in rows 32-64 of the upgraded sheet: the cube's own
+        // textureHeight default (32) must be raised BEFORE addBox bakes the faces
+        b.append(fld).append(".").append(texH).append(" = 64.0f; ");
+        b.append(fld).append(".").append(addBox).append("(").append(xyz).append(", ").append(w)
+            .append(", 12, 4, gr); ");
+        b.append(fld).append(".").append(setPivot).append("(").append(pivot).append("); ");
+    }
+
+    /** The five shell draws + rotation sync, called once from the render
+     * method (b1.8+ native alpha test discards the unpainted band texels). */
+    private static String renderLayersSrc(String renderName) {
+        return "public void lf$renderLayers(float g) { if (lf$bodyLayer == null) return; lf$syncLayers(); "
+            + "lf$bodyLayer." + renderName + "(g); lf$armRLayer." + renderName + "(g); "
+            + "lf$armLLayer." + renderName + "(g); lf$legRLayer." + renderName + "(g); "
+            + "lf$legLLayer." + renderName + "(g); }";
+    }
+
+    /**
+     * Era C showModel: the positive draw gate in ModelRenderer.render(F)V. The
+     * b1.8 shape is `if (!showModel) return;` (getfield; ifne; return) - the
+     * same as era A. The neighbouring `if (field_1402_i) return;` hide flag is
+     * the mirror image (getfield; ifeq; return) and the private compiled flag
+     * (ifeq into the body) must not be picked: an ifeq is a positive gate ONLY
+     * when it jumps over a body (not when it sits over a return), an ifne is a
+     * positive gate only when it sits over a return. Exactly one public
+     * candidate is required - two would be ambiguous.
+     */
+    static String showModelNameC(ClassFile cf) {
+        java.util.HashSet pubBool = new java.util.HashSet();
+        Iterator fis = cf.getFields().iterator();
+        while (fis.hasNext()) {
+            FieldInfo fi = (FieldInfo) fis.next();
+            if ("Z".equals(fi.getDescriptor()) && (fi.getAccessFlags() & AccessFlag.PUBLIC) != 0) {
+                pubBool.add(fi.getName());
+            }
+        }
+        MethodInfo target = null;
+        Iterator ms = cf.getMethods().iterator();
+        while (ms.hasNext()) {
+            MethodInfo mi = (MethodInfo) ms.next();
+            if ("(F)V".equals(mi.getDescriptor()) && mi.getCodeAttribute() != null) {
+                target = mi;
+                break;
+            }
+        }
+        if (target == null) {
+            return null;
+        }
+        ConstPool cp = target.getConstPool();
+        CodeIterator ci = target.getCodeAttribute().iterator();
+        String found = null;
+        try {
+            while (ci.hasNext()) {
+                int p = ci.next();
+                if (ci.byteAt(p) != 180) {
+                    continue;
+                }
+                int idx = ci.u16bitAt(p + 1);
+                if (cp.getTag(idx) != ConstPool.CONST_Fieldref || !"Z".equals(cp.getFieldrefType(idx))) {
+                    continue;
+                }
+                String fname = cp.getFieldrefName(idx);
+                if (!pubBool.contains(fname)) {
+                    continue;
+                }
+                int q = ci.next();
+                int qop = ci.byteAt(q);
+                if (qop != 153 && qop != 154) {
+                    continue;
+                }
+                int r = ci.next();
+                boolean isRet = ci.byteAt(r) == 177;
+                // ifne over return = `if (!flag) return;` (show gate);
+                // ifeq NOT over return = `if (flag) { body }` (show gate)
+                boolean gate = (qop == 154) == isRet;
+                if (gate) {
+                    if (found != null) {
+                        return null;
+                    }
+                    found = fname;
+                }
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        return found;
+    }
+
     static CtTransformer modelSurgeryC(final String cube) {
+        return modelSurgeryC(cube, false, false);
+    }
+
+    static CtTransformer modelSurgeryC(final String cube, final boolean slimC) {
+        return modelSurgeryC(cube, slimC, false);
+    }
+
+    static CtTransformer modelSurgeryC(final String cube, final boolean slimC, final boolean layersC) {
         return new CtTransformer() {
             public void transform(CtClass cc) throws Exception {
                 ClassFile cf = cc.getClassFile();
@@ -1125,6 +1598,12 @@ class Skin64Surgery {
                 }
                 CodeAttribute ca = ctor.getCodeAttribute();
                 CodeIterator ci = ca.iterator();
+                // base box field names for the era C layer sync: read before the
+                // surgery gaps shift anything, while every sites[] position is exact
+                String[] boxF = new String[sites.length];
+                for (int i = 0; i < sites.length; i++) {
+                    boxF[i] = cp.getFieldrefName(ci.u16bitAt(sites[i][4] + 1));
+                }
                 for (int i = sites.length - 1; i >= 0; i--) {
                     int[] s = sites[i];
                     int shift = 0;
@@ -1168,6 +1647,211 @@ class Skin64Surgery {
                 ca.setMaxStack(ca.getMaxStack() + 2);
                 Logger.info("[skin64] modelC " + cc.getName() + ": left limbs -> (32,48)/(16,48), textureHeight=" + texH
                     + " -> 64 on 8 boxes (cloak stays 32).");
+
+                boolean layersOn = false;
+                if (layersC) {
+                    // map the five base boxes by their verified classic origins
+                    String bodyF = null, armRF = null, armLF = null, legRF = null, legLF = null;
+                    for (int i = 0; i < sites.length; i++) {
+                        int u = sites[i][1], v = sites[i][3];
+                        if (boxF[i] == null) {
+                            continue;
+                        }
+                        if (u == 16 && v == 16) {
+                            bodyF = boxF[i];
+                        } else if (u == 40 && v == 16) {
+                            if (sites[i][5] >= 0) armLF = boxF[i]; else armRF = boxF[i];
+                        } else if (u == 0 && v == 16) {
+                            if (sites[i][5] >= 0) legLF = boxF[i]; else legRF = boxF[i];
+                        }
+                    }
+                    ClassFile cubeCf = cubeCt.getClassFile();
+                    String addBox = cubeMethodName(cubeCf, "(FFFIIIF)V");
+                    String setPivot = cubeMethodName(cubeCf, "(FFF)V");
+                    String showModel = showModelNameC(cubeCf);
+                    // render method: >=6 (getfield box; float load; cube (F)V) triples;
+                    // driver: the setRotationAngles-style pure field writer (5-6 cube
+                    // F fields written, no render triples - renderEars-style helpers
+                    // and the ctor drop out on the triples==0 / >=5 gates)
+                    String cubeInt = cube.replace('.', '/');
+                    MethodInfo renderMi = null, driverMi = null;
+                    int renderRet = -1, renderMref = -1, pushPos = -1, pushLen = 0;
+                    ArrayList rotNames = new ArrayList();
+                    Iterator ms2 = cf.getMethods().iterator();
+                    while (ms2.hasNext()) {
+                        MethodInfo mi = (MethodInfo) ms2.next();
+                        if (mi.getCodeAttribute() == null) {
+                            continue;
+                        }
+                        CodeAttribute ca2 = mi.getCodeAttribute();
+                        CodeIterator ci2 = ca2.iterator();
+                        ArrayList pL = new ArrayList();
+                        ArrayList oL = new ArrayList();
+                        try {
+                            while (ci2.hasNext()) {
+                                int p = ci2.next();
+                                pL.add(new Integer(p));
+                                oL.add(new Integer(ci2.byteAt(p)));
+                            }
+                        } catch (Exception e) {
+                            continue;
+                        }
+                        int triples = 0, lastRet = -1, mref = -1, pp = -1, pl = 0;
+                        java.util.HashSet rotSet = new java.util.HashSet();
+                        try {
+                            int mm = pL.size();
+                            for (int k = 0; k < mm; k++) {
+                                int op = ((Integer) oL.get(k)).intValue();
+                                int p = ((Integer) pL.get(k)).intValue();
+                                if (op == 177) {
+                                    lastRet = p;
+                                } else if (op == 182 && k >= 2) {
+                                    int idx = ci2.u16bitAt(p + 1);
+                                    if (cp.getTag(idx) == ConstPool.CONST_Methodref
+                                        && cube.equals(cp.getMethodrefClassName(idx).replace('/', '.'))
+                                        && "(F)V".equals(cp.getMethodrefType(idx))) {
+                                        int pop = ((Integer) oL.get(k - 1)).intValue();
+                                        int gop = ((Integer) oL.get(k - 2)).intValue();
+                                        if (gop == 180 && isFloatLoad(pop)) {
+                                            int gp = ((Integer) pL.get(k - 2)).intValue();
+                                            int fr = ci2.u16bitAt(gp + 1);
+                                            if (cp.getTag(fr) == ConstPool.CONST_Fieldref
+                                                && cc.getName().equals(cp.getFieldrefClassName(fr).replace('/', '.'))
+                                                && ("L" + cubeInt + ";").equals(cp.getFieldrefType(fr))) {
+                                                triples++;
+                                                if (mref < 0) {
+                                                    mref = idx;
+                                                    pp = ((Integer) pL.get(k - 1)).intValue();
+                                                    pl = floatLoadLen(pop);
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if (op == 181) {
+                                    int idx = ci2.u16bitAt(p + 1);
+                                    if (cp.getTag(idx) == ConstPool.CONST_Fieldref
+                                        && cube.equals(cp.getFieldrefClassName(idx).replace('/', '.'))
+                                        && "F".equals(cp.getFieldrefType(idx))) {
+                                        rotSet.add(cp.getFieldrefName(idx));
+                                    }
+                                }
+                            }
+                        } catch (Exception e) {
+                            continue;
+                        }
+                        if (triples >= 6 && renderMi == null) {
+                            renderMi = mi;
+                            renderRet = lastRet;
+                            renderMref = mref;
+                            pushPos = pp;
+                            pushLen = pl;
+                        } else if (triples == 0 && rotSet.size() >= 5 && rotSet.size() <= 6 && driverMi == null) {
+                            driverMi = mi;
+                            rotNames.addAll(rotSet);
+                        }
+                    }
+                    layersOn = bodyF != null && armRF != null && armLF != null && legRF != null && legLF != null
+                        && addBox != null && setPivot != null && showModel != null
+                        && renderMi != null && driverMi != null && renderRet >= 0;
+                    if (layersOn) {
+                        // javassist compiles the layer sources: every member it
+                        // touches must be public (b1.8 ModelRenderer is)
+                        Iterator fis = cubeCf.getFields().iterator();
+                        while (fis.hasNext()) {
+                            FieldInfo fi = (FieldInfo) fis.next();
+                            if ((fi.getName().equals(showModel) || fi.getName().equals(texH)
+                                    || rotNames.contains(fi.getName()))
+                                && (fi.getAccessFlags() & AccessFlag.PUBLIC) == 0) {
+                                layersOn = false;
+                            }
+                        }
+                        Iterator fms = cubeCf.getMethods().iterator();
+                        String renderName = cp.getMethodrefName(renderMref);
+                        while (layersOn && fms.hasNext()) {
+                            MethodInfo cmi = (MethodInfo) fms.next();
+                            String d = cmi.getDescriptor();
+                            // descriptor-precise: a bare (F)V match would also hit
+                            // the PRIVATE compileDisplayList (b1.8 d) and veto
+                            // everything; same for the addBox/setPivot overloads
+                            boolean touch = (cmi.isConstructor() && ("(L" + cf.getSuperclass() + ";II)V").equals(d))
+                                || ("(FFFIIIF)V".equals(d) && addBox.equals(cmi.getName()))
+                                || ("(FFF)V".equals(d) && setPivot.equals(cmi.getName()))
+                                || ("(F)V".equals(d) && renderName.equals(cmi.getName()));
+                            if (touch && (cmi.getAccessFlags() & AccessFlag.PUBLIC) == 0) {
+                                layersOn = false;
+                            }
+                        }
+                    }
+                    if (layersOn) {
+                        // 1) ctor: lf$initLayers(grow, 4) before the final return -
+                        // the slim copies made below inherit the call and retarget
+                        // the width to their own slot
+                        int ilMref = cp.addMethodrefInfo(cp.getThisClassInfo(),
+                            cp.addNameAndTypeInfo("lf$initLayers", "(FI)V"));
+                        int lastRet = -1;
+                        CodeIterator cci = ca.iterator();
+                        try {
+                            while (cci.hasNext()) {
+                                int p = cci.next();
+                                if (cci.byteAt(p) == 177) {
+                                    lastRet = p;
+                                }
+                            }
+                        } catch (Exception e) {
+                            lastRet = -1;
+                        }
+                        if (lastRet < 0) {
+                            layersOn = false;
+                        } else {
+                            cci.insertGap(lastRet, 6);
+                            cci.writeByte(42, lastRet);             // aload_0
+                            cci.writeByte(35, lastRet + 1);         // fload_1 (grow)
+                            cci.writeByte(7, lastRet + 2);          // iconst_4 (steve width)
+                            cci.writeByte(182, lastRet + 3);
+                            cci.write16bit(ilMref, lastRet + 4);
+                        }
+                    }
+                    if (layersOn) {
+                        // 2) render: lf$renderLayers(grow) before the final return
+                        // (the sync + five shell draws live in the method body;
+                        // b1.8 runs a native alpha test, no GL bracket needed)
+                        byte[] push = new byte[pushLen];
+                        System.arraycopy(renderMi.getCodeAttribute().getCode(), pushPos, push, 0, pushLen);
+                        int rlMref = cp.addMethodrefInfo(cp.getThisClassInfo(),
+                            cp.addNameAndTypeInfo("lf$renderLayers", "(F)V"));
+                        CodeIterator rci = renderMi.getCodeAttribute().iterator();
+                        rci.insertGap(renderRet, 2 + pushLen + 3);
+                        rci.writeByte(42, renderRet);
+                        for (int j = 0; j < pushLen; j++) {
+                            rci.writeByte(push[j] & 0xFF, renderRet + 1 + j);
+                        }
+                        rci.writeByte(182, renderRet + 1 + pushLen);
+                        rci.write16bit(rlMref, renderRet + 2 + pushLen);
+                        // 3) fields then sources (every scan iteration is done)
+                        addLayerField(cc, cubeCt, "lf$bodyLayer");
+                        addLayerField(cc, cubeCt, "lf$armRLayer");
+                        addLayerField(cc, cubeCt, "lf$armLLayer");
+                        addLayerField(cc, cubeCt, "lf$legRLayer");
+                        addLayerField(cc, cubeCt, "lf$legLLayer");
+                        cc.addMethod(CtNewMethod.make(initLayersCSrc(cube, addBox, setPivot, showModel, texH), cc));
+                        cc.addMethod(CtNewMethod.make(syncLayersSrc(rotNames, bodyF, armRF, armLF, legRF, legLF), cc));
+                        cc.addMethod(CtNewMethod.make(renderLayersSrc(cp.getMethodrefName(renderMref)), cc));
+                        cc.addMethod(CtNewMethod.make(setLayersSrc(showModel), cc));
+                        Logger.info("[skin64] modelC " + cc.getName() + ": 5 layer boxes wired ("
+                            + addBox + "/" + setPivot + "/" + showModel + ", rot " + rotNames.size()
+                            + ", render ." + renderMi.getName() + ").");
+                    } else if (layersC) {
+                        Logger.info("[skin64] modelC " + cc.getName() + ": layer anchors absent (body=" + bodyF
+                            + " armR=" + armRF + " armL=" + armLF + " legR=" + legRF + " legL=" + legLF
+                            + " addBox=" + addBox + " setPivot=" + setPivot + " showModel=" + showModel
+                            + " render=" + (renderMi != null ? renderMi.getName() : "null")
+                            + " driver=" + (driverMi != null ? driverMi.getName() : "null")
+                            + " rot=" + rotNames.size() + " pubgate=" + layersOn + "), hat stays the only overlay.");
+                    }
+                }
+                if (slimC) {
+                    modelCCtorCopies(cf, cp, ctor, cube, cc.getName());
+                }
             }
         };
     }

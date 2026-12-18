@@ -337,7 +337,36 @@ public class Skin64Addon extends Addon {
                     Skin64Surgery.subClassSurgery(model, cube, face));
             }
         } else {
-            pool.addCtTransformer(model, Skin64Surgery.modelSurgeryC(cube));
+            // era C slim route: RenderPlayer's grow-0 ctor site rides the
+            // (FI)V copies added to the biped; armor models (grow 0.5/1.0)
+            // keep the untouched 4px ctors. The proxy drops the slim->steve
+            // bake when this flag is set (lf.skin64.eraCslim).
+            boolean slimC = false;
+            ClassFile baseCf = null;
+            if (renderAt >= 0) {
+                for (int i = 0; i < n; i++) {
+                    if (base.equals(names[i])) {
+                        baseCf = files[i];
+                        break;
+                    }
+                }
+                slimC = Skin64Surgery.eraCRendererPlan(files[renderAt], baseCf, model, base);
+            }
+            if (slimC) {
+                Agent.setSetting("lf.skin64.eraCslim", true);
+            }
+            // era C native models only carry the hat shell - the body/arm/leg
+            // overlays of a 1.8 sheet would vanish. Inject the five real 3D
+            // layer boxes (independent gate: -Dlf.skin64.eraClayers=false).
+            boolean layersC = Agent.getBooleanSetting("lf.skin64.eraClayers", true);
+            pool.addCtTransformer(model, Skin64Surgery.modelSurgeryC(cube, slimC, layersC));
+            if (slimC) {
+                pool.addCtTransformer(render, Skin64Surgery.renderCSlimSurgery(model, base));
+                Logger.info("[skin64] era C slim route armed: " + model
+                    + " gains (FFI)V/(FI)V, grow-0 sites in " + render + ".");
+            } else {
+                Logger.info("[skin64] era C slim anchors absent, player models stay 4px (steve bake).");
+            }
             // era C limb-rebuild subclasses (ModelSkeleton): the same shape
             // scan the era-A/B pass runs, feeding modelSubSurgeryC instead of
             // the vDiv bracket. getSuperclass may hand back either form in

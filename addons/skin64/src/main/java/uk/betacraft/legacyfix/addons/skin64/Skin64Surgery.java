@@ -14,6 +14,7 @@ import javassist.bytecode.CodeIterator;
 import javassist.bytecode.ConstPool;
 import javassist.bytecode.FieldInfo;
 import javassist.bytecode.MethodInfo;
+import uk.betacraft.legacyfix.Agent;
 import uk.betacraft.legacyfix.Logger;
 import uk.betacraft.legacyfix.patch.api.CtTransformer;
 
@@ -1424,7 +1425,8 @@ class Skin64Surgery {
      * first arg and the depth is 4 like the base boxes. grow = base + 0.25,
      * arm width rides the ctor's slim slot.
      */
-    private static String initLayersCSrc(String cube, String addBox, String setPivot, String showModel, String texH) {
+    private static String initLayersCSrc(String cube, String addBox, String setPivot, String showModel,
+            String texH, String boxList) {
         StringBuffer b = new StringBuffer();
         b.append("public void lf$initLayers(float g, int w) { float gr = g + 0.25f; float ay = 4.0f - 0.5f * w; ");
         cLayerBox(b, cube, addBox, setPivot, "lf$bodyLayer", 16, 32,
@@ -1437,6 +1439,17 @@ class Skin64Surgery {
             "-2.0f, 0.0f, -2.0f", "4", "-2.0f, 12.0f, 0.0f", texH);
         cLayerBox(b, cube, addBox, setPivot, "lf$legLLayer", 0, 48,
             "-2.0f, 0.0f, -2.0f", "4", "2.0f, 12.0f, 0.0f", texH);
+        // the ModelRenderer ctor self-registers into the owning model's boxList -
+        // era C ModelBiped.render draws its seven boxes EXPLICITLY, so the loop
+        // over boxList (ModelBase.render(F)V, used by the first-person arm pass
+        // and other single-float callers) would also draw the shells in passes
+        // they do not belong to (the underwater tint blob / FP color leak). Pull
+        // them back out: lf$renderLayers is the one and only shell draw site.
+        b.append("this.").append(boxList).append(".remove(lf$bodyLayer); ");
+        b.append("this.").append(boxList).append(".remove(lf$armRLayer); ");
+        b.append("this.").append(boxList).append(".remove(lf$armLLayer); ");
+        b.append("this.").append(boxList).append(".remove(lf$legRLayer); ");
+        b.append("this.").append(boxList).append(".remove(lf$legLLayer); ");
         // armor-model clones (grow 0.5/1.0) never show the shells
         b.append("if (g != 0.0f) { lf$bodyLayer.").append(showModel).append(" = false; ");
         b.append("lf$armRLayer.").append(showModel).append(" = false; lf$armLLayer.").append(showModel).append(" = false; ");
@@ -1669,6 +1682,26 @@ class Skin64Surgery {
                     String addBox = cubeMethodName(cubeCf, "(FFFIIIF)V");
                     String setPivot = cubeMethodName(cubeCf, "(FFF)V");
                     String showModel = showModelNameC(cubeCf);
+                    // the base class's box registry (ModelBase's public List field):
+                    // unique List/ArrayList descriptor, else the layers skip
+                    String boxListF = null;
+                    try {
+                        ClassFile baseCf = cc.getClassPool().get(cf.getSuperclass()).getClassFile();
+                        Iterator bif = baseCf.getFields().iterator();
+                        while (bif.hasNext()) {
+                            FieldInfo fi = (FieldInfo) bif.next();
+                            String d = fi.getDescriptor();
+                            if (d.equals("Ljava/util/List;") || d.equals("Ljava/util/ArrayList;")) {
+                                if (boxListF != null) {
+                                    boxListF = null;
+                                    break;
+                                }
+                                boxListF = fi.getName();
+                            }
+                        }
+                    } catch (Exception e) {
+                        boxListF = null;
+                    }
                     // render method: >=6 (getfield box; float load; cube (F)V) triples;
                     // driver: the setRotationAngles-style pure field writer (5-6 cube
                     // F fields written, no render triples - renderEars-style helpers
@@ -1751,7 +1784,7 @@ class Skin64Surgery {
                         }
                     }
                     layersOn = bodyF != null && armRF != null && armLF != null && legRF != null && legLF != null
-                        && addBox != null && setPivot != null && showModel != null
+                        && addBox != null && setPivot != null && showModel != null && boxListF != null
                         && renderMi != null && driverMi != null && renderRet >= 0;
                     if (layersOn) {
                         // javassist compiles the layer sources: every member it
@@ -1833,13 +1866,22 @@ class Skin64Surgery {
                         addLayerField(cc, cubeCt, "lf$armLLayer");
                         addLayerField(cc, cubeCt, "lf$legRLayer");
                         addLayerField(cc, cubeCt, "lf$legLLayer");
-                        cc.addMethod(CtNewMethod.make(initLayersCSrc(cube, addBox, setPivot, showModel, texH), cc));
+                        cc.addMethod(CtNewMethod.make(initLayersCSrc(cube, addBox, setPivot, showModel, texH, boxListF), cc));
                         cc.addMethod(CtNewMethod.make(syncLayersSrc(rotNames, bodyF, armRF, armLF, legRF, legLF), cc));
                         cc.addMethod(CtNewMethod.make(renderLayersSrc(cp.getMethodrefName(renderMref)), cc));
                         cc.addMethod(CtNewMethod.make(setLayersSrc(showModel), cc));
                         Logger.info("[skin64] modelC " + cc.getName() + ": 5 layer boxes wired ("
                             + addBox + "/" + setPivot + "/" + showModel + ", rot " + rotNames.size()
                             + ", render ." + renderMi.getName() + ").");
+                        if (Agent.getBooleanSetting("lf.skin64.dumpLayers", false)) {
+                            StringBuffer px = new StringBuffer();
+                            for (int j = 0; j < pushLen; j++) {
+                                px.append(push[j] & 0xFF).append(" ");
+                            }
+                            Logger.info("[skin64] dump: driver=" + driverMi.getName() + driverMi.getDescriptor()
+                                + " renderDesc=" + renderMi.getDescriptor() + " push=[" + px + "]"
+                                + " rots=" + rotNames + " boxList=" + boxListF);
+                        }
                     } else if (layersC) {
                         Logger.info("[skin64] modelC " + cc.getName() + ": layer anchors absent (body=" + bodyF
                             + " armR=" + armRF + " armL=" + armLF + " legR=" + legRF + " legL=" + legLF

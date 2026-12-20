@@ -63,6 +63,7 @@ public class Patcher implements PatchPool {
         new ModLoaderPackagePatch(),
         new ClassicPerformancePatch(),
         new ClassicResizePatch(),
+        new ViewportSeedPatch(),
         new DemoPatch()
     };
 

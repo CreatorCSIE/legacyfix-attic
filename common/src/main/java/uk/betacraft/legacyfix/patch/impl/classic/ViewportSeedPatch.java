@@ -6,6 +6,7 @@ import javassist.CtField;
 import javassist.bytecode.CodeAttribute;
 import javassist.bytecode.CodeIterator;
 import javassist.bytecode.ConstPool;
+import javassist.bytecode.MethodInfo;
 import javassist.bytecode.Opcode;
 import uk.betacraft.legacyfix.Logger;
 import uk.betacraft.legacyfix.patch.GameClasses;
@@ -23,8 +24,9 @@ import uk.betacraft.legacyfix.patch.api.PatchUnapplicableException;
  * viewport (e.g. 640x480 / 854x480). The loading screen (Classic) and the
  * Mojang splash (Beta) render pre-main-loop with those values, producing a
  * small window in the corner for a few seconds. This patch overwrites the
- * width/height fields at the end of the Minecraft constructor with the real
- * screen size passed by the launcher via -Dglfwstub.windowWidth/windowHeight.
+ * width/height fields inside the Minecraft constructor (right after its last
+ * original store of them) with the real screen size passed by the launcher via
+ * -Dglfwstub.windowWidth/windowHeight.
  * <p>
  * Orthogonal to classic-resize: seed = construction-time initial value
  * (pre-loop segment), resize = per-frame reconciliation in the main loop
@@ -121,29 +123,41 @@ public class ViewportSeedPatch extends Patch {
                 }
 
                 for (CtConstructor ctor : ctClass.getDeclaredConstructors()) {
-                    if (!assignsIntField(ctor, widthFieldName)) {
-                        continue;
+                    if (seedConstructor(ctClass, ctor, widthFieldName, heightFieldName, seedWidth, seedHeight)) {
+                        Logger.debug("Seeded viewport in " + ctClass.getName() + " constructor");
                     }
-
-                    ctor.insertAfter("" +
-                        "this." + widthFieldName + " = " + seedWidth + ";" +
-                        "this." + heightFieldName + " = " + seedHeight + ";"
-                    );
-                    Logger.debug("Seeded viewport in " + ctClass.getName() + " constructor");
                 }
             }
         });
     }
 
-    private boolean assignsIntField(CtConstructor ctor, String fieldName) {
+    /**
+     * Emits the seed stores right after the last original PUTFIELD of the
+     * width/height pair inside the constructor body.
+     * <p>
+     * insertAfter() must not be used here: the Classic constructor ends with an
+     * exception handler that overwrites local 0 ("catch AWTException -> astore_0")
+     * before a shared return tail, so the verifier merges local 0 to a type that
+     * is not the Minecraft class and rejects PUTFIELD on this. Mid-body insertion
+     * keeps local 0 == this on the main path. Placing the seed after both original
+     * stores also prevents a later "putfield height" from clobbering the seeded value.
+     */
+    private boolean seedConstructor(CtClass ctClass, CtConstructor ctor,
+                                    String widthFieldName, String heightFieldName,
+                                    int seedWidth, int seedHeight) {
         try {
-            CodeAttribute codeAttribute = ctor.getMethodInfo().getCodeAttribute();
+            MethodInfo methodInfo = ctor.getMethodInfo();
+            CodeAttribute codeAttribute = methodInfo.getCodeAttribute();
             if (codeAttribute == null) {
                 return false;
             }
 
             CodeIterator codeIterator = codeAttribute.iterator();
-            ConstPool constPool = ctor.getMethodInfo().getConstPool();
+            ConstPool constPool = methodInfo.getConstPool();
+
+            boolean sawWidth = false;
+            boolean sawHeight = false;
+            int insertPos = -1;
 
             while (codeIterator.hasNext()) {
                 int pos = codeIterator.next();
@@ -152,15 +166,54 @@ public class ViewportSeedPatch extends Patch {
                 }
 
                 int fieldIndex = codeIterator.u16bitAt(pos + 1);
-                if (fieldName.equals(constPool.getFieldrefName(fieldIndex))
-                    && "I".equals(constPool.getFieldrefType(fieldIndex))
-                ) {
-                    return true;
+                if (!"I".equals(constPool.getFieldrefType(fieldIndex))) {
+                    continue;
                 }
-            }
-        } catch (Exception ignored) {
-        }
 
-        return false;
+                String fieldName = constPool.getFieldrefName(fieldIndex);
+                boolean isWidth = fieldName.equals(widthFieldName);
+                if (!isWidth && !fieldName.equals(heightFieldName)) {
+                    continue;
+                }
+
+                sawWidth |= isWidth;
+                sawHeight |= !isWidth;
+                insertPos = pos + 3;
+            }
+
+            if (!sawWidth || !sawHeight) {
+                return false;
+            }
+
+            String internalName = ctClass.getName().replace('.', '/');
+            int classIndex = constPool.addClassInfo(internalName);
+            int widthRef = constPool.addFieldrefInfo(classIndex, widthFieldName, "I");
+            int heightRef = constPool.addFieldrefInfo(classIndex, heightFieldName, "I");
+
+            // The forked javassist is prehistoric and diverges from the standard API:
+            // Bytecode serializes garbage, insertGap(int,int) returns the gap LENGTH
+            // (use insertGapAt + Gap.position instead), and writeByte/write16bit take
+            // (value, pos) in that order (see Skin64Surgery usage).
+            CodeIterator.Gap gap = codeIterator.insertGapAt(insertPos, 14, false);
+            int p = gap.position;
+            codeIterator.writeByte(Opcode.ALOAD_0, p++);
+            codeIterator.writeByte(Opcode.SIPUSH, p++);
+            codeIterator.write16bit(seedWidth, p);
+            p += 2;
+            codeIterator.writeByte(Opcode.PUTFIELD, p++);
+            codeIterator.write16bit(widthRef, p);
+            p += 2;
+            codeIterator.writeByte(Opcode.ALOAD_0, p++);
+            codeIterator.writeByte(Opcode.SIPUSH, p++);
+            codeIterator.write16bit(seedHeight, p);
+            p += 2;
+            codeIterator.writeByte(Opcode.PUTFIELD, p++);
+            codeIterator.write16bit(heightRef, p);
+
+            return true;
+        } catch (Exception e) {
+            Logger.error("ViewportSeedPatch", e);
+            return false;
+        }
     }
 }

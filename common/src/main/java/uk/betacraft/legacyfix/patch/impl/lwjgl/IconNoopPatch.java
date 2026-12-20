@@ -32,7 +32,18 @@ public class IconNoopPatch extends Patch {
                 } catch (NotFoundException e) {
                     return;
                 }
-                setIconMethod.insertBefore("return;");
+                // lwjgl2 Display.setIcon returns void, but the lwjglx shim on
+                // Pojav-family Android declares an int return. insertBefore() keeps
+                // the old body/handler tables and corrupts the StackMapTable
+                // (VerifyError), so replace the whole body with a typed stub.
+                String returnType = setIconMethod.getReturnType().getName();
+                if ("void".equals(returnType)) {
+                    setIconMethod.setBody(null);
+                } else if ("long".equals(returnType)) {
+                    setIconMethod.setBody("return 0L;");
+                } else {
+                    setIconMethod.setBody("return 0;");
+                }
             }
         });
     }

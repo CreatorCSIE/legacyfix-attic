@@ -47,6 +47,7 @@ public class Patcher implements PatchPool {
         new LWJGL3MethodsPatch(),
         new Classic15aServerPortPatch(),
         new DeAwtPatch(),
+        new ExitAfterRunPatch(),
         new MousePatch(),
         new MacKeyboardPatch(),
         new VSyncPatch(),

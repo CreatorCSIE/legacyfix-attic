@@ -204,18 +204,9 @@ public class DeAwtPatch extends Patch {
             throw new PatchException("No update method found");
         }
 
-        boolean hookUpdate = isFinallyBlockEmpty(updateMethod);
-        boolean exitAfterRun = updateMethod != runMethod || !hookUpdate;
-
-        runMethod.addCatch("{ $e.printStackTrace(); System.exit(1); throw $e; }", pool.getRawClass("java.lang.Throwable"));
-
-        if (hookUpdate) {
-            updateMethod.insertAfter(SHUTDOWN_HOOK, true);
-        }
-
-        if (exitAfterRun) {
-            runMethod.insertAfter("System.exit(0);", true);
-        }
+        // Exit semantics (addCatch exit(1) / SHUTDOWN_HOOK after update /
+        // System.exit(0) after run) live in ExitAfterRunPatch - single owner,
+        // so disabling DeAWT no longer drops the process exit handling.
 
         final CtMethod resizeMethod = findResizeMethod(gameClass);
         if (resizeMethod == null) {
@@ -429,7 +420,7 @@ public class DeAwtPatch extends Patch {
         return null;
     }
 
-    private CtMethod findUpdateMethod(CtClass gameClass, CtMethod runMethod) throws Exception {
+    public static CtMethod findUpdateMethod(CtClass gameClass, CtMethod runMethod) throws Exception {
         MethodInfo mi = runMethod.getMethodInfo();
         CodeAttribute ca = mi.getCodeAttribute();
         if (ca == null) {
@@ -488,45 +479,6 @@ public class DeAwtPatch extends Patch {
         }
 
         return null;
-    }
-
-    private boolean isFinallyBlockEmpty(CtMethod method) {
-        MethodInfo mi = method.getMethodInfo();
-        CodeAttribute ca = mi.getCodeAttribute();
-        if (ca == null) return false;
-
-        ExceptionTable et = ca.getExceptionTable();
-        if (et == null || et.size() == 0) return false;
-
-        boolean foundFinally = false;
-        CodeIterator it = ca.iterator();
-        for (int i = 0; i < et.size(); i++) {
-            if (et.catchType(i) != 0) continue;
-
-            foundFinally = true;
-            int pos = et.handlerPc(i);
-            it.move(pos);
-
-            try {
-                while (it.hasNext()) {
-                    int index = it.next();
-                    int opcode = it.byteAt(index);
-
-                    if (opcode == Opcode.ATHROW) {
-                        break;
-                    }
-
-                    if (opcode == Opcode.INVOKEVIRTUAL || opcode == Opcode.INVOKESTATIC ||
-                        opcode == Opcode.INVOKESPECIAL || opcode == Opcode.INVOKEINTERFACE) {
-                        return false;
-                    }
-                }
-            } catch (BadBytecode e) {
-                break;
-            }
-        }
-
-        return foundFinally;
     }
 
     @SuppressWarnings("unused")

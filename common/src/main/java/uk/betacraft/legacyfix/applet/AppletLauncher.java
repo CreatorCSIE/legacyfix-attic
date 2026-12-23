@@ -58,8 +58,14 @@ public class AppletLauncher {
         String minecraftAppletClassName = GameArgs.getValue("appletClass", null);
         String mainClassName = GameArgs.getValue("mainClass", null);
 
-        if (minecraftAppletClassName != null && !launchEntry(minecraftAppletClassName)) {
-            Logger.error("Failed to find explicit applet class: \"" + minecraftAppletClassName + "\"");
+        // AppletFrame.launch() is non-blocking, so an explicit applet class must
+        // return here: falling through to the candidate loop would instantiate a
+        // SECOND applet (second game thread -> Display.create() ISE on the first
+        // thread's context, plus the teardown/crash-panel chains it triggers).
+        if (minecraftAppletClassName != null) {
+            if (!launchEntry(minecraftAppletClassName)) {
+                Logger.error("Failed to find explicit applet class: \"" + minecraftAppletClassName + "\"");
+            }
             return;
         }
 

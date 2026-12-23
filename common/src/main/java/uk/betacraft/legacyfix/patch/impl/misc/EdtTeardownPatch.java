@@ -6,44 +6,38 @@ import javassist.bytecode.BadBytecode;
 import javassist.bytecode.CodeAttribute;
 import javassist.bytecode.CodeIterator;
 import javassist.bytecode.ConstPool;
-import javassist.bytecode.MethodInfo;
 import javassist.bytecode.Opcode;
 import uk.betacraft.legacyfix.Logger;
 import uk.betacraft.legacyfix.patch.GameClasses;
-import uk.betacraft.legacyfix.patch.api.CtTransformer;
 import uk.betacraft.legacyfix.patch.api.Patch;
 import uk.betacraft.legacyfix.patch.api.PatchPool;
 import uk.betacraft.legacyfix.patch.api.PatchUnapplicableException;
 import uk.betacraft.legacyfix.patch.api.Transformer;
 
 /**
- * Fixes the inf-20100629/0630 Android freeze (double "Minecraft main thread"
- * racing on the AWTTreeLock).
+ * Runs the applet-era crash panel (MinecraftAppletImpl.displayUnexpectedThrowable)
+ * on the EDT instead of the game thread.
  * <p>
- * Part A: the applet-implementation crash panel
- * (MinecraftAppletImpl.displayUnexpectedThrowable) runs
- * {@code applet.removeAll()} on the game thread. On Cacio, peer dispose
- * cascades into Window.dispose -> EventQueue.invokeAndWait while the game
- * thread holds the AWTTreeLock, while the EDT blocks on that same lock -
- * a deterministic deadlock. The patch injects a prologue that re-queues the
- * whole method on the EDT via {@code uk.betacraft.legacyfix.proxy.EdtTeardown}
- * (see that class for the contract), so the game thread never holds AWT
- * state across invokeAndWait. Desktop JDK teardown becomes async but equivalent.
+ * Bug6 forensics reclassified the inf-20100629/0630 freeze: the second game
+ * thread came from AppletLauncher double-launching the explicit applet class
+ * (fixed in AppletLauncher.launch itself). The teardown analysis still holds
+ * as a downstream hazard: on a real crash the panel runs
+ * {@code applet.removeAll()} on the game thread, and under Cacio peer
+ * cascading that is removeAll -> peer dispose -> Window.dispose ->
+ * EventQueue.invokeAndWait while holding the AWTTreeLock - a deterministic
+ * deadlock that freezes the whole UI instead of showing the crash report.
  * <p>
- * Part B: MinecraftApplet.shutdown() nulls its game-thread field
- * unconditionally after {@code join(10000)}, even when the thread is still
- * alive and stuck on AWT. The next addNotify then passes the
- * "mcThread == null" guard and starts a second game thread. The patch inserts
- * an {@code isAlive()} check before the field nulling: a still-running thread
- * keeps the reference, blocking the double start.
+ * The patch injects a prologue that re-queues the whole method on the EDT via
+ * {@code uk.betacraft.legacyfix.proxy.EdtTeardown} (see that class for the
+ * contract), so a genuine crash degrades to an async panel instead of a
+ * UI-wide deadlock. Desktop JDK behavior is equivalent (panel appears a
+ * moment later); on the EDT the body still runs inline.
  * <p>
- * Shape-gated (no obfuscated names hardcoded):
- * A matches a method on a direct subclass of the Minecraft class taking one
- * reference parameter whose body calls removeAll()V + validate()V;
- * B matches a method of the applet class that calls Thread.join(J)V and then
- * stores null into a java.lang.Thread field of the same class.
- * Classic/indev/beta applets have no crash-panel method on the impl subclass,
- * so A is a no-op there; B applies wherever the shutdown shape exists.
+ * Shape-gated (no obfuscated names hardcoded): matches a method on a direct
+ * subclass of the Minecraft class taking one reference parameter whose body
+ * calls removeAll()V + validate()V. Classic/indev keep their panel on the
+ * applet class itself, so this is a no-op there; it hits the infdev
+ * impl classes (0630 r / 0629 p) and the beta-era MinecraftAppletImpl.
  */
 public class EdtTeardownPatch extends Patch {
     private static final String HELPER_CLASS = "uk.betacraft.legacyfix.proxy.EdtTeardown";
@@ -51,13 +45,13 @@ public class EdtTeardownPatch extends Patch {
         "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)Z";
 
     public EdtTeardownPatch() {
-        super("edtTeardown", "Runs the applet crash panel on the EDT and blocks double game-thread start after a stuck shutdown", true);
+        super("edtTeardown", "Runs the applet crash panel on the EDT", true);
     }
 
     @Override
     public boolean shouldApply(PatchPool patchPool) {
-        // Applet-era games only (Classic..Infdev): the crash panel and the
-        // mcThread join/null shutdown shape live in the MinecraftApplet chain.
+        // Applet-era games only (Classic..Beta): the crash panel lives in the
+        // MinecraftApplet/MinecraftAppletImpl chain. 1.0+ has no such panel.
         return super.shouldApply(patchPool) &&
             (
                 patchPool.getRawClass("com.mojang.minecraft.MinecraftApplet") != null ||
@@ -78,10 +72,7 @@ public class EdtTeardownPatch extends Patch {
         }
 
         patchCrashPanel(patchPool, minecraftClassName);
-        patchShutdownGuard(patchPool, appletClassName);
     }
-
-    // --- Part A: crash panel teardown -> EDT ---
 
     private void patchCrashPanel(final PatchPool patchPool, final String minecraftClassName) {
         patchPool.addTransformer(new Transformer() {
@@ -190,103 +181,5 @@ public class EdtTeardownPatch extends Patch {
         it.write16bit(4, 12);
         it.writeByte(Opcode.RETURN, 14);
         ca.computeMaxStack();
-    }
-
-    // --- Part B: shutdown() must not discard a still-alive game thread ---
-
-    private void patchShutdownGuard(final PatchPool patchPool, final String appletClassName) {
-        patchPool.addCtTransformer(appletClassName, new CtTransformer() {
-            public void transform(CtClass ctClass) throws Exception {
-                for (CtMethod method : ctClass.getDeclaredMethods()) {
-                    MethodInfo mi = method.getMethodInfo();
-                    CodeAttribute ca = mi.getCodeAttribute();
-                    if (ca == null || !joinsThread(mi)) {
-                        continue;
-                    }
-
-                    if (insertAliveGuard(mi, ca, ctClass.getName())) {
-                        Logger.debug("edtTeardown", "isAlive() guard added before mcThread nulling in "
-                            + ctClass.getName() + "." + method.getName());
-                        return;
-                    }
-                }
-            }
-        });
-    }
-
-    private boolean joinsThread(MethodInfo mi) {
-        ConstPool cp = mi.getConstPool();
-        CodeIterator it = mi.getCodeAttribute().iterator();
-
-        try {
-            while (it.hasNext()) {
-                int pos = it.next();
-                if (it.byteAt(pos) != Opcode.INVOKEVIRTUAL) {
-                    continue;
-                }
-
-                int index = it.u16bitAt(pos + 1);
-                if ("java.lang.Thread".equals(cp.getMethodrefClassName(index))
-                    && "join".equals(cp.getMethodrefName(index))
-                    && "(J)V".equals(cp.getMethodrefType(index))
-                ) {
-                    return true;
-                }
-            }
-        } catch (BadBytecode ignored) {
-        }
-
-        return false;
-    }
-
-    private boolean insertAliveGuard(MethodInfo mi, CodeAttribute ca, String className) {
-        ConstPool cp = mi.getConstPool();
-        CodeIterator it = ca.iterator();
-
-        try {
-            while (it.hasNext()) {
-                int pos = it.next();
-                if (it.byteAt(pos) != Opcode.ACONST_NULL) {
-                    continue;
-                }
-
-                int put = it.next();
-                if (it.byteAt(put) != Opcode.PUTFIELD) {
-                    continue;
-                }
-
-                int fieldIndex = it.u16bitAt(put + 1);
-                if (!"Ljava/lang/Thread;".equals(cp.getFieldrefType(fieldIndex))
-                    || !className.equals(cp.getFieldrefClassName(fieldIndex))
-                ) {
-                    continue;
-                }
-
-                int threadClass = cp.addClassInfo("java.lang.Thread");
-                int isAliveRef = cp.addMethodrefInfo(threadClass,
-                    cp.addNameAndTypeInfo("isAlive", "()Z"));
-
-                // Stack on entry: [objectref] (pushed by the original code before ACONST_NULL).
-                // DUP; GETFIELD mcThread; INVOKEVIRTUAL isAlive()Z;
-                // IFEQ +5 -> dead-thread path; POP; RETURN -> alive-thread path;
-                // ACONST_NULL; PUTFIELD mcThread; <rest> (original tail, untouched).
-                // The POP on the alive path drops the objectref so RETURN sees an empty stack.
-                it.insertGap(pos, 12);
-                it.writeByte(Opcode.DUP, pos);
-                it.writeByte(Opcode.GETFIELD, pos + 1);
-                it.write16bit(fieldIndex, pos + 2);
-                it.writeByte(Opcode.INVOKEVIRTUAL, pos + 4);
-                it.write16bit(isAliveRef, pos + 5);
-                it.writeByte(Opcode.IFEQ, pos + 7);
-                it.write16bit(5, pos + 8);
-                it.writeByte(Opcode.POP, pos + 10);
-                it.writeByte(Opcode.RETURN, pos + 11);
-                ca.computeMaxStack();
-                return true;
-            }
-        } catch (BadBytecode ignored) {
-        }
-
-        return false;
     }
 }

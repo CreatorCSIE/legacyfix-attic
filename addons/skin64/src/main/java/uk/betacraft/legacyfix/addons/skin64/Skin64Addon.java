@@ -360,6 +360,13 @@ public class Skin64Addon extends Addon {
             // layer boxes (independent gate: -Dlf.skin64.eraClayers=false).
             boolean layersC = Agent.getBooleanSetting("lf.skin64.eraClayers", true);
             pool.addCtTransformer(model, Skin64Surgery.modelSurgeryC(cube, slimC, layersC));
+            if (layersC) {
+                // first-person sleeve: RenderPlayer.renderArm draws the armR box
+                // directly, bypassing the model render method where the shell
+                // lines live; fpArmSurgeryC re-derives the layer plan from the
+                // raw model bytes and skips cleanly when the anchors are absent.
+                pool.addCtTransformer(render, Skin64Surgery.fpArmSurgeryC(model, cube));
+            }
             if (slimC) {
                 pool.addCtTransformer(render, Skin64Surgery.renderCSlimSurgery(model, base));
                 Logger.info("[skin64] era C slim route armed: " + model
